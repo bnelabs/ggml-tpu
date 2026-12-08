@@ -325,6 +325,25 @@ bool supports_op(const ggml_tensor * op) {
             }
             return s1->ne[0] == s0->ne[1] && s1->ne[1] == s0->ne[2] && s1->ne[2] == 1;
         }
+        case GGML_OP_DSV4_HC_POST: {
+            // x {n_embd, n_tokens}, residual {n_embd, hc, n_tokens}, post {hc, n_tokens},
+            // comb {hc_src, hc_dst, n_tokens} or NULL -> {n_embd, hc, n_tokens}
+            const ggml_tensor * res = op->src[1], * post = op->src[2], * comb = op->src[3];
+            for (const ggml_tensor * s : {s0, res, post}) {
+                if (!s || s->type != GGML_TYPE_F32) return false;
+            }
+            if (op->type != GGML_TYPE_F32) return false;
+            if (s0->ne[2] != 1 || s0->ne[3] != 1 || res->ne[3] != 1 || post->ne[2] != 1 || post->ne[3] != 1) return false;
+            const int64_t hc = res->ne[1];
+            if (op->ne[0] != s0->ne[0] || op->ne[1] != hc || op->ne[2] != s0->ne[1] || op->ne[3] != 1) return false;
+            if (res->ne[0] != s0->ne[0] || res->ne[2] != s0->ne[1]) return false;
+            if (post->ne[0] != hc || post->ne[1] != s0->ne[1]) return false;
+            if (comb) {
+                if (comb->type != GGML_TYPE_F32 || comb->ne[3] != 1) return false;
+                if (comb->ne[0] != hc || comb->ne[1] != hc || comb->ne[2] != s0->ne[1]) return false;
+            }
+            return true;
+        }
         case GGML_OP_SSM_CONV: {
             // sx {d_conv-1+n_t, d_inner, n_s}, kernel {d_conv, d_inner} -> {d_inner, n_t, n_s}
             if (s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
@@ -767,6 +786,7 @@ private:
     V op_soft_max(const ggml_tensor * X);
     V op_ssm_conv(const ggml_tensor * X);
     V op_dsv4_hc_pre(const ggml_tensor * X);
+    V op_dsv4_hc_post(const ggml_tensor * X);
     V op_gated_delta_net(const ggml_tensor * X);
     V op_l2_norm(const ggml_tensor * X);
     V op_glu(const ggml_tensor * X);
@@ -1092,6 +1112,26 @@ V Lowerer::op_dsv4_hc_pre(const ggml_tensor * X) {
     return b_.mul_s(b_.reduce(b_.mul(x, w), {2}, "add"), scale);
 }
 
+V Lowerer::op_dsv4_hc_post(const ggml_tensor * X) {
+    // out[i, d, t] = x[i, t] * post[d, t] + sum_s residual[i, s, t] * comb[d, s, t]; comb NULL keeps each stream
+    const V x   = f32(value(X->src[0]));   // [1, 1, n_tokens, n_embd]
+    const V res = f32(value(X->src[1]));   // [1, n_tokens, hc, n_embd]
+    const V p   = f32(value(X->src[2]));   // [1, 1, n_tokens, hc]
+
+    // x is {1, 1, n_tokens, n_embd}: move the tokens next to the residual's before broadcasting over hc
+    V out = b_.mul(b_.bcast_to(b_.transpose(x, {0, 2, 1, 3}), res.sh),
+                   b_.bcast_to(b_.transpose(p, {0, 2, 3, 1}), res.sh));
+    if (X->src[3]) {
+        const V c = f32(value(X->src[3]));   // [1, n_tokens, hc_src, hc_dst]
+        // batch over tokens, contract the source stream -> [1, n_tokens, n_embd, hc_dst]
+        const V m = b_.dot_general(res, c, {0, 1}, {0, 1}, {2}, {2}, "f32", prec_.c_str());
+        out = b_.add(out, b_.transpose(m, {0, 1, 3, 2}));
+    } else {
+        out = b_.add(out, res);
+    }
+    return out;
+}
+
 V Lowerer::op_gated_delta_net(const ggml_tensor * X) {
     // token-sequential scan; the state is a matrix M[j][i] per (sequence, head), i.e. shape4 [B, H, S_v, S_v]
     const ggml_tensor * q = X->src[0], * k = X->src[1], * v = X->src[2], * g = X->src[3], * beta = X->src[4],
@@ -1284,6 +1324,7 @@ V Lowerer::compute(const ggml_tensor * X) {
         case GGML_OP_SOFT_MAX: return op_soft_max(X);
         case GGML_OP_SSM_CONV: return op_ssm_conv(X);
         case GGML_OP_DSV4_HC_PRE: return op_dsv4_hc_pre(X);
+        case GGML_OP_DSV4_HC_POST: return op_dsv4_hc_post(X);
         case GGML_OP_GATED_DELTA_NET: return op_gated_delta_net(X);
         case GGML_OP_ROPE:     return op_rope(X);
         case GGML_OP_MUL_MAT:  return op_mul_mat(X);
