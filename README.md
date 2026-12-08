@@ -48,7 +48,12 @@ export GGML_TPU_PLATFORM=cpu JAX_PLATFORMS=cpu
 
 `notebooks/qwen4-35b-v6e-colab.ipynb` builds both trees on a Colab TPU runtime and runs `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` through the `pjrt` executor. The notebook itself has not been run.
 
-34.5 B parameters in `bf16` is about 69 GB, so on a 32 GB v6e-1 the default `GGML_TPU_QUANT` does not fit: use `packed`.
+v6e-1 is a paid-tier accelerator (a free account gets v5e-1). The runtime advertises 172 GiB of host RAM, which
+this backend needs: it keeps a host copy of every device buffer, so 24.3 GB of weights is held twice. Colab
+ships `jax==0.11.2` with `libtpu==0.0.50`; `pip install "jax[tpu]"` would downgrade `libtpu` to 0.0.48 and
+break the `pjrt` executor, so build with what is installed.
+
+56.4 B parameters in 912 tensors, measured from the GGUF tensor headers; `UD-IQ2_XS` is 24.3 GB of weights. In `bf16` the same weights would be about 113 GB, so on a v6e-1 the default `GGML_TPU_QUANT` does not fit and `packed` is the only usable mode. `UD-Q2_K_XL` (27.5 GB) fits with little room to spare; `UD-Q3_K_XL` and everything larger do not fit 31.25 GiB of usable HBM.
 
 ## Environment variables
 
@@ -89,6 +94,7 @@ Verified on 2026-12-08 on the CPU through XLA (jax 0.12.1, llama.cpp `8bb3cf0d2`
 | `test-backend-ops -b TPU0`, whole suite with `GGML_TPU_MATERIALIZE_ALL=1` | 7150/7151 |
 | `tpu-regress`, 5 graph patterns | 5/5, worst relative error 1.5e-05 |
 | `test-backend-ops -b TPU0` for the ops `qwen4exp` adds: `MUL_MAT_ID`, `ARGSORT`, `TOP_K`, `ADD_ID`, `FILL`, `REPEAT`, `CUMSUM`, `SOFTPLUS`, `ggml_cast`, IM-RoPE | all pass |
+| a dense model end to end, `Qwen2.5-0.5B-Instruct` Q4_K_M through `llama-completion` and `tpu-compare` | 15 tokens generated at 2.42 tok/s; argmax agreement 9/9, worst nmse 1.278e-03; no unsupported op |
 
 The one failure is `SUM` on a permuted tensor whose total lands near zero: relative error 0.24 against a 1e-7 tolerance, and it changes between runs. The CPU sums in double precision, so there is nothing to compare against.
 
