@@ -212,6 +212,8 @@ bool supports_op(const ggml_tensor * op) {
         case GGML_OP_RMS_NORM:
         case GGML_OP_NORM:
             return f(s0) && op->type == GGML_TYPE_F32;
+        case GGML_OP_L2_NORM:
+            return s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_are_same_shape(s0, op);
         case GGML_OP_UNARY:
             if (!f(s0) || !is_float(op->type)) return false;
             switch (ggml_get_unary_op(op)) {
@@ -728,6 +730,7 @@ private:
     V op_set_rows(const ggml_tensor * X);
     V op_soft_max(const ggml_tensor * X);
     V op_ssm_conv(const ggml_tensor * X);
+    V op_l2_norm(const ggml_tensor * X);
     V op_glu(const ggml_tensor * X);
     V op_unary(const ggml_tensor * X);
 };
@@ -1008,6 +1011,15 @@ V Lowerer::op_soft_max(const ggml_tensor * X) {
     return b_.div(e, s);
 }
 
+V Lowerer::op_l2_norm(const ggml_tensor * X) {
+    float eps;
+    memcpy(&eps, X->op_params, sizeof(float));
+    const V x = f32_value(X->src[0]);
+    const V n = reduce_last(b_.mul(x, x), "add");
+    const V scale = b_.div(b_.splat(1.0, n.sh, "f32"), b_.max(b_.unary("sqrt", n), b_.splat(eps, n.sh, "f32")));
+    return b_.mul(x, b_.bcast_to(scale, x.sh));
+}
+
 V Lowerer::op_ssm_conv(const ggml_tensor * X) {
     // depthwise causal conv1d: out[s, t, c] = sum_k x[s, c, t + k] * w[c, k]
     const ggml_tensor * sx = X->src[0];
@@ -1138,6 +1150,7 @@ V Lowerer::compute(const ggml_tensor * X) {
             V r = b_.unary("rsqrt", b_.add_s(ms, eps));
             return b_.mul(x, b_.bcast_to(r, x.sh));
         }
+        case GGML_OP_L2_NORM:   return op_l2_norm(X);
         case GGML_OP_UNARY:    return op_unary(X);
         case GGML_OP_GLU:      return op_glu(X);
         case GGML_OP_SOFT_MAX: return op_soft_max(X);
