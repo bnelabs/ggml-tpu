@@ -267,10 +267,14 @@ bool supports_op(const ggml_tensor * op) {
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32);
         }
         case GGML_OP_MUL_MAT:
+            // src[2] and src[3] are the optional quantization scales of ggml_mul_mat_ext, which are not lowered
+            if (op->src[2] || op->src[3]) return false;
             return (is_float(s0->type) || is_block_quant(s0->type)) && f(s1) && op->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT_ID: {
             const ggml_tensor * ids = op->src[2];
             if (!ids || !f(s1) || op->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) return false;
+            // src[3] and src[4] are the optional quantization scales of ggml_mul_mat_id_ext, which are not lowered
+            if (op->src[3] || op->src[4]) return false;
             if (as_int8(s0) || !(is_float(s0->type) || is_block_quant(s0->type))) return false;
             if (s0 != root_of(s0) || !ggml_is_contiguous(s0)) return false;
             if (s0->ne[3] != 1 || s1->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) return false;
@@ -313,6 +317,30 @@ bool supports_op(const ggml_tensor * op) {
         }
         case GGML_OP_TOP_K:
             return s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 && op->ne[0] <= s0->ne[0];
+        case GGML_OP_TOP_K_MASK: {
+            // mask {n_kv, m1, m2, m3} -> {n_kv, t1, t2, t3}, the mask row taken with modular indexing
+            const ggml_tensor * top_k = op->src[1], * score = op->src[2], * blocks = op->src[3], * extra = op->src[4];
+            if (!top_k || top_k->type != GGML_TYPE_I32 || op->type != s0->type) return false;
+            if (s0->type != GGML_TYPE_F32 && s0->type != GGML_TYPE_F16) return false;
+            if (op->ne[0] != s0->ne[0]) return false;
+            for (int k = 1; k < 4; k++) if (op->ne[k] != top_k->ne[k]) return false;
+            if (score) {
+                if (score->type != GGML_TYPE_F32) return false;
+                for (int k = 1; k < 4; k++) if (score->ne[k] != top_k->ne[k]) return false;
+            }
+            if (blocks) {
+                if (blocks->type != GGML_TYPE_I32 || blocks->ne[2] != 1 || blocks->ne[3] != 1) return false;
+                if (score && blocks->ne[1] != score->ne[0]) return false;
+            }
+            if (extra) {
+                if (extra->type != GGML_TYPE_I32) return false;
+                for (int k = 1; k < 4; k++) if (extra->ne[k] != top_k->ne[k]) return false;
+            }
+            // one mask row for every row, or one row per row: the general modular case is not lowered
+            const bool one  = s0->ne[1] == 1 && s0->ne[2] == 1 && s0->ne[3] == 1;
+            const bool same = s0->ne[1] == top_k->ne[1] && s0->ne[2] == top_k->ne[2] && s0->ne[3] == top_k->ne[3];
+            return one || same;
+        }
         case GGML_OP_CUMSUM:
             return s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_is_contiguous(s0);
         case GGML_OP_DSV4_HC_PRE: {
@@ -379,6 +407,8 @@ bool supports_op(const ggml_tensor * op) {
             // slots the op leaves unwritten (n_tokens < K) would have to keep the caller's bytes
             const int64_t K = ggml_get_op_params_i32(op, 0);
             if (K < 1 || K > T) return false;
+            // op param 1 is n_pend: the replay of the previous ubatch's pending tokens is not lowered here
+            if (ggml_get_op_params_i32(op, 1) != 0) return false;
             // q/k may carry fewer heads (tiled) or fewer sequences (shared) than v
             for (const ggml_tensor * x : {op->src[0], op->src[1]}) {
                 if (x->ne[0] != S_v || x->ne[2] != T) return false;
@@ -799,6 +829,7 @@ private:
     V op_rope(const ggml_tensor * X);
     V op_get_rows(const ggml_tensor * X);
     V op_set_rows(const ggml_tensor * X);
+    V op_top_k_mask(const ggml_tensor * X);
     V op_soft_max(const ggml_tensor * X);
     V op_ssm_conv(const ggml_tensor * X);
     V op_dsv4_hc_pre(const ggml_tensor * X);
@@ -890,7 +921,8 @@ V Lowerer::op_mul_mat_id(const ggml_tensor * X) {
     for (int64_t t0 = 0; t0 < T; t0 += chunk) {
         const int64_t tc = std::min(chunk, T - t0);
         V Ic = b_.slice(I, {t0, 0, 0}, {t0 + tc, U, 1});
-        V G  = b_.gather(A, Ic, {tc, U, M, W}, {2, 3}, {0, 1}, {1}, 2, {1, 1, M, W});
+        // an id of -1 skips the slot: read a valid expert, then zero the row
+        V G  = b_.gather(A, b_.max(Ic, b_.splat(0, Ic.sh, "i32")), {tc, U, M, W}, {2, 3}, {0, 1}, {1}, 2, {1, 1, M, W});
         V Wc = packed ? dq_.blocks(G, as->type, K) : f32(G);  // [tc, U, M, K]
         V Bc = b_.slice(B, {t0, 0, 0}, {t0 + tc, Ub, K});     // [tc, Ub, K]
         if (Ub == 1) {
@@ -908,7 +940,10 @@ V Lowerer::op_mul_mat_id(const ggml_tensor * X) {
             Wc = b_.convert(Wc, "bf16");
             Bc = b_.convert(Bc, "bf16");
         }
-        parts.push_back(b_.dot_general(Wc, Bc, {0, 1}, {0, 1}, {3}, {3}, "f32", prec_.c_str()));  // [tc, U, M, 1]
+        V part = b_.dot_general(Wc, Bc, {0, 1}, {0, 1}, {3}, {3}, "f32", prec_.c_str());  // [tc, U, M, 1]
+        V live = b_.select(b_.compare("GE", Ic, b_.splat(0, Ic.sh, "i32"), "SIGNED"), b_.splat(1.0, Ic.sh, "f32"),
+                           b_.splat(0.0, Ic.sh, "f32"));
+        parts.push_back(b_.mul(part, b_.bcast_to(b_.reshape(live, {tc, U, 1, 1}), part.sh)));
     }
     return b_.reshape(b_.concat(parts, 0), shape4(X));
 }
@@ -932,7 +967,7 @@ V Lowerer::op_rope(const ggml_tensor * X) {
     const int64_t K = n_dims / 2;
 
     float corr_dims[2];
-    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(X), corr_dims);
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
     float mscale = attn_factor;
     if (ext_factor != 0.0f) mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
@@ -1066,6 +1101,70 @@ V Lowerer::op_set_rows(const ggml_tensor * X) {
     V c2 = b_.iota(ish, 1, "i32");
     V idx = b_.concat({c3, c2, I}, 3);
     return b_.scatter(D, idx, S, {3}, {0, 1, 2}, {0, 1, 2}, 3);
+}
+
+// keep the mask's cells picked by top_k (through blocks, if given) and by extra, -inf elsewhere
+V Lowerer::op_top_k_mask(const ggml_tensor * X) {
+    const ggml_tensor * mask = X->src[0], * top_k = X->src[1], * score = X->src[2], * blocks = X->src[3],
+                       * extra = X->src[4];
+    const int64_t n_kv = X->ne[0];
+    const int64_t R    = X->ne[1] * X->ne[2] * X->ne[3];
+    const int64_t n_top = top_k->ne[0];
+
+    // one mask row for every row, or one row per row (supports_op rejects the modular case in between)
+    V Mv = f32(value(mask));
+    V Mr = mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1 ? b_.bcast_to(b_.reshape(Mv, {1, n_kv}), {R, n_kv})
+                                                                    : b_.reshape(Mv, {R, n_kv});
+
+    const int64_t n_pick = blocks ? blocks->ne[1] : (score ? score->ne[0] : n_kv);
+    V P    = b_.reshape(b_.convert(value(top_k), "i32"), {R, n_top});
+    V zero = b_.splat(0, P.sh, "i32");
+    V Pc   = b_.min(b_.max(P, zero), b_.splat((double) (n_pick - 1), P.sh, "i32"));
+    // a pick out of range, or one whose score is not above -inf, is skipped
+    V live = b_.compare("GE", P, zero, "SIGNED");
+    live = b_.binary("and", live, b_.compare("LT", P, b_.splat((double) n_pick, P.sh, "i32"), "SIGNED"));
+    if (score) {
+        // every operand dim the slice starts at has to be in the index vector, so the row goes in with the pick
+        V Sv   = b_.reshape(f32(value(score)), {R, n_pick, 1});
+        Shape ish = {R, n_top, 1};
+        V sidx = b_.concat({b_.iota(ish, 0, "i32"), b_.reshape(Pc, ish)}, 2);
+        V s    = b_.reshape(b_.gather(Sv, sidx, {R, n_top, 1}, {2}, {0, 1}, {0, 1}, 2, {1, 1, 1}), {R, n_top});
+        live = b_.binary("and", live, b_.compare("GT", s, b_.splat(-INFINITY, s.sh, "f32")));
+    }
+
+    V C, ok;
+    if (blocks) {
+        const int64_t n_blk = blocks->ne[0];
+        V Bv   = b_.reshape(b_.convert(value(blocks), "i32"), {n_pick, n_blk});
+        V cols = b_.gather(Bv, b_.reshape(Pc, {R, n_top, 1}), {R, n_top, n_blk}, {2}, {0}, {0}, 2, {1, n_blk});
+        V lv   = b_.bcast_to(b_.reshape(live, {R, n_top, 1}), {R, n_top, n_blk});
+        ok = b_.binary("and", lv, b_.compare("GE", cols, b_.splat(0, cols.sh, "i32"), "SIGNED"));
+        ok = b_.binary("and", ok, b_.compare("LT", cols, b_.splat((double) n_kv, cols.sh, "i32"), "SIGNED"));
+        C  = b_.reshape(cols, {R, n_top * n_blk});
+        ok = b_.reshape(ok, {R, n_top * n_blk});
+    } else {
+        C  = P;
+        ok = b_.binary("and", live, b_.compare("LT", P, b_.splat((double) n_kv, P.sh, "i32"), "SIGNED"));
+    }
+    if (extra) {
+        V E   = b_.reshape(b_.convert(value(extra), "i32"), {R, extra->ne[0]});
+        V eok = b_.compare("GE", E, b_.splat(0, E.sh, "i32"), "SIGNED");
+        eok = b_.binary("and", eok, b_.compare("LT", E, b_.splat((double) n_kv, E.sh, "i32"), "SIGNED"));
+        C  = b_.concat({C, E}, 1);
+        ok = b_.concat({ok, eok}, 1);
+    }
+
+    // a dead or out-of-range cell is sent to a spare column, which is sliced off again
+    const int64_t N = C.sh[1];
+    Shape ish = {R, N, 1};
+    V col = b_.select(ok, C, b_.splat((double) n_kv, C.sh, "i32"));
+    V idx = b_.concat({b_.iota(ish, 0, "i32"), b_.reshape(col, ish)}, 2);
+    V acc = b_.splat(0.0, {R, n_kv + 1, 1}, "f32");
+    V sc  = b_.scatter(acc, idx, b_.splat(1.0, {R, N, 1}, "f32"), {2}, {0, 1}, {0, 1}, 2);
+    V kept = b_.reshape(b_.slice(sc, {0, 0, 0}, {R, n_kv, 1}), {R, n_kv});
+    V out  = b_.select(b_.compare("GT", kept, b_.splat(0.5, kept.sh, "f32")), Mr,
+                       b_.splat(-INFINITY, Mr.sh, "f32"));
+    return b_.reshape(b_.convert(out, et_of(X->type)), shape4(X));
 }
 
 V Lowerer::op_soft_max(const ggml_tensor * X) {
@@ -1389,7 +1488,11 @@ V Lowerer::compute(const ggml_tensor * X) {
             // ids[i1, i2] picks row ids[i1,i2] of the [n_expert, ne0] table for every i0
             V I = b_.reshape(b_.convert(value(id), "i32"), {a->ne[3], a->ne[2], a->ne[1], 1});
             V tbl = b_.reshape(f32(value(bt)), {bt->ne[1], bt->ne[0]});
-            V G = b_.gather(tbl, I, shape4(X), {3}, {0}, {0}, 3, {1, a->ne[0]});
+            // an id of -1 adds nothing: send it to a zero row appended to the table
+            V tbl0 = b_.concat({tbl, b_.splat(0.0, {1, bt->ne[0]}, "f32")}, 0);
+            V I0 = b_.select(b_.compare("GE", I, b_.splat(0, I.sh, "i32"), "SIGNED"), I,
+                             b_.splat((double) bt->ne[1], I.sh, "i32"));
+            V G = b_.gather(tbl0, I0, shape4(X), {3}, {0}, {0}, 3, {1, a->ne[0]});
             return b_.add(f32(value(a)), G);
         }
         case GGML_OP_ARGSORT: {
@@ -1406,6 +1509,7 @@ V Lowerer::compute(const ggml_tensor * X) {
             V x = f32(value(X->src[0]));
             return b_.cumsum(x, x.rank() - 1);
         }
+        case GGML_OP_TOP_K_MASK: return op_top_k_mask(X);
         default:
             throw std::runtime_error(std::string("ggml-tpu: op not implemented: ") + ggml_op_desc(X));
     }
@@ -1414,13 +1518,29 @@ V Lowerer::compute(const ggml_tensor * X) {
 Lowered Lowerer::run(const ggml_cgraph * g) {
     const int n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(g));
     std::unordered_set<const ggml_tensor *> used;
+    // in-graph src references per tensor, counted over every node of the split, like cgraph->use_counts
+    std::unordered_map<const ggml_tensor *, int> refs;
     std::vector<const ggml_tensor *> nodes;
     for (int i = 0; i < n; i++) {
         const ggml_tensor * X = ggml_graph_node(const_cast<ggml_cgraph *>(g), i);
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            if (X->src[s]) {
+                used.insert(X->src[s]);
+                refs[X->src[s]]++;
+            }
+        }
         if ((X->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
         nodes.push_back(X);
-        for (int s = 0; s < GGML_MAX_SRC; s++) if (X->src[s]) used.insert(X->src[s]);
     }
+
+    // A split is a ggml_graph_view, so use_counts is the whole graph's count. A root this split computes whose
+    // count exceeds the references seen here is also read by a later split; llama.cpp only copies a cross-split
+    // input when the two splits sit on different backends, so nothing else would keep it.
+    auto read_later = [&](const ggml_tensor * X) {
+        if (!g->use_counts) return false;
+        const size_t pos = ggml_hash_find(&g->visited_hash_set, X);
+        return pos != GGML_HASHSET_FULL && ggml_bitset_get(g->visited_hash_set.used, pos) && g->use_counts[pos] > refs[X];
+    };
 
     for (const ggml_tensor * X : nodes) {
         if (is_view_op(X->op)) continue;
@@ -1458,7 +1578,8 @@ Lowered Lowerer::run(const ggml_cgraph * g) {
     };
     for (auto * R : written_) add_out(R);
     for (const ggml_tensor * X : nodes) {
-        if (!used.count(X) || (X->flags & GGML_TENSOR_FLAG_OUTPUT) || mat_all_ || keep_.count(X) || keep_.count(root_of(X))) {
+        if (!used.count(X) || (X->flags & GGML_TENSOR_FLAG_OUTPUT) || mat_all_ || keep_.count(X) || keep_.count(root_of(X)) ||
+            read_later(X)) {
             add_out(root_of(X));
         }
     }

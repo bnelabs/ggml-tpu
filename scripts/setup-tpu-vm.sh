@@ -2,7 +2,7 @@
 # Build llama.cpp and ggml-tpu on a Cloud TPU VM. Expects the ggml-tpu source in ~/ggml-tpu.
 # usage: bash ~/ggml-tpu/scripts/setup-tpu-vm.sh [llama.cpp commit]
 set -euo pipefail
-COMMIT=${1:-7182ef71e}
+COMMIT=${1:-74e7f44650}
 
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential cmake git python3-dev python3-pip curl > /dev/null

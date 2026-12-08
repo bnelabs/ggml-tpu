@@ -213,6 +213,14 @@ int main(int argc, char ** argv) {
              ggml_tensor * s = ggml_leaky_relu(ctx, h, 0.1f, false);
              b.out = ggml_add(ctx, r, s);
          }},
+        // an intermediate used by the TPU split that computes it and by a later TPU split, with a CPU split in
+        // between that does not read it: the scheduler copies nothing across two splits on the same backend
+        {"intermediate read by a later TPU split", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph *) {
+             ggml_tensor * h = ggml_mul(ctx, input(ci, b, 16, 8), input(ci, b, 16, 8));
+             ggml_tensor * r = ggml_rms_norm(ctx, h, 1e-6f);
+             ggml_tensor * c = ggml_leaky_relu(ctx, input(ci, b, 16, 8), 0.1f, false);
+             b.out = ggml_add(ctx, ggml_add(ctx, r, c), h);
+         }},
         // a computed tensor updated in place, then read through the original tensor
         {"read after in-place write", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
              ggml_tensor * x = input(ci, b, 16, 8), * y = input(ci, b, 16, 8);

@@ -10,14 +10,14 @@ llama.cpp hands a backend a graph of tensor operations. This backend turns the w
 
 - **Weights and the KV cache stay on the device.** A tensor is downloaded only when llama.cpp reads it back.
 - **Views are lowered, not copied.** Reshapes, permutes and KV-cache slices become reshape, slice and transpose when the strides allow it, and gather/scatter otherwise. In-place writes update the parent tensor inside the program.
-- **Only some tensors are program outputs:** the graph's final nodes, tensors llama.cpp flags as outputs, tensors written in place, and the inputs of any operation this backend turns down (the scheduler runs those on the CPU and reads their inputs from here). Other intermediates are dropped; reading one aborts and names `GGML_TPU_MATERIALIZE_ALL=1`.
+- **Only some tensors are program outputs:** the graph's final nodes, tensors llama.cpp flags as outputs, tensors written in place, tensors a later scheduler split reads back, and the inputs of any operation this backend turns down (the scheduler runs those on the CPU and reads their inputs from here). Other intermediates are dropped; reading one aborts and names `GGML_TPU_MATERIALIZE_ALL=1`.
 - **Quantized weights** have three device formats, chosen with `GGML_TPU_QUANT`: `bf16` (default, dequantized on upload, fastest, rounds the weights), `int8` (exact, int8 codes plus one f32 scale per 32-weight block) and `packed` (the ggml blocks as they are, dequantized exactly inside each program — the only mode that supports the K-quants and IQ-quants). `Q4_1`, `Q5_1`, `Q8_1`, `TQ1_0`, `TQ2_0`, `IQ1_S` and `IQ1_M` fall back to the CPU.
 - **Mixture-of-experts** runs on the device. `MUL_MAT_ID` gathers the used experts' weights per token and multiplies them in token chunks sized by `GGML_TPU_MMID_BUDGET_MB`, so the gathered weights fit in HBM. `ARGSORT`, `TOP_K`, `ADD_ID`, `FILL`, `REPEAT` and `CUMSUM` are lowered too.
 - **Two executors.** `GGML_TPU_EXECUTOR=pjrt` loads `libtpu.so` and drives the TPU through the PJRT C API: no Python at run time, and the right choice on a TPU. `jax` embeds the Python interpreter that has JAX installed, so the lowering can be tested on a workstation without a TPU.
 
 ## Build
 
-Needs a llama.cpp tree built with `BUILD_SHARED_LIBS=ON`. For Qwen4-35B-A3B that tree must have `src/models/qwen4exp.cpp`; this branch was developed against llama.cpp `8bb3cf0d2`.
+Needs a llama.cpp tree built with `BUILD_SHARED_LIBS=ON`. For Qwen4-35B-A3B that tree must have `src/models/qwen4exp.cpp` and the `qwen4` pre-tokenizer, which `SC117`'s GGUF names; this branch was developed against llama.cpp `74e7f44650`.
 
 ```bash
 cd ~/llama.cpp
@@ -110,7 +110,7 @@ what libtpu and XLA reserve for themselves, which has not been measured.
 | `GGML_TPU_MAX_PROGRAMS` | compiled programs kept per backend; the least recently used is freed beyond it (default 64, `0` = no limit) |
 | `GGML_TPU_MEMORY_MB` | device memory to report when the platform reports none (default 8192) |
 | `GGML_TPU_SYNC` | wait for the device after every program, so `GGML_TPU_VERBOSE=1` timings show device time |
-| `GGML_TPU_VERBOSE` | `1` logs compiles and unsupported ops, `2` also dumps programs |
+| `GGML_TPU_VERBOSE` | `1` logs compiles and unsupported ops, `2` also dumps programs. The logs go through ggml's INFO level, which llama.cpp's `common_log` ranks below its default threshold, so pass `-v` to the tool as well or nothing is printed |
 | `GGML_TPU_DUMP_DIR` | where `.mlir` dumps go |
 | `GGML_TPU_COMPILE_OPTIONS_FILE` | replaces the embedded XLA compile options with a file's bytes |
 | `GGML_TPU_INT8_MATMUL` | `blockwise` scales per-block partial sums instead of the weights |
@@ -119,46 +119,55 @@ what libtpu and XLA reserve for themselves, which has not been measured.
 ## Tests
 
 - `test-backend-ops -b TPU0 -o <OP>` compares one operation against llama.cpp's CPU backend. An all-caps `-o` entry is matched against `ggml_op_desc`, which for a unary tensor is the unary op name: `-o SOFTPLUS`.
-- `build/tpu-regress` runs whole graphs through `ggml_backend_sched` with the CPU as fallback, as llama.cpp does, and compares them with the CPU alone: an intermediate read by a CPU split, a read after an in-place write, a copy into a tensor nothing has written, a strided root copied from the CPU, llama.cpp's `build_moe_ffn` as `qwen4exp` calls it, and `qwen4exp`'s recurrent layer, hyper-connection layer, lightning indexer, one full layer and 41 of them stacked. The tolerance is 1e-3, widened to four times how far one f32 ulp of input moves the CPU reference, which a deep stack of untrained weights needs.
+- `build/tpu-regress` runs whole graphs through `ggml_backend_sched` with the CPU as fallback, as llama.cpp does, and compares them with the CPU alone: an intermediate read by a CPU split, an intermediate read by a later TPU split, a read after an in-place write, a copy into a tensor nothing has written, a strided root copied from the CPU, llama.cpp's `build_moe_ffn` as `qwen4exp` calls it, and `qwen4exp`'s recurrent layer, hyper-connection layer, lightning indexer, one full layer and 41 of them stacked. The tolerance is 1e-3, widened to four times how far one f32 ulp of input moves the CPU reference, which a deep stack of untrained weights needs.
 - `build/tpu-compare -m model.gguf` loads one model twice, on the CPU and on this backend, feeds both the same tokens and compares the logits at every step.
 
-Two `test-backend-ops` cases compute a whole graph and then read nodes this backend drops — `MUL_MAT_ID_SHARED` and `TOPK_MOE` — so they need `GGML_TPU_MATERIALIZE_ALL=1`. Without it the read aborts and ends the run. `ggml_backend_compare_graph_backend` reads those nodes without telling the backend, and llama.cpp's scheduler passes split graphs that have no flagged output either, so there is no rule that keeps them by default.
+Two `test-backend-ops` cases compute a whole graph and then read nodes this backend drops — `MUL_MAT_ID_SHARED` and `TOPK_MOE` — so they need `GGML_TPU_MATERIALIZE_ALL=1`. Without it the read aborts and ends the run: `ggml_backend_compare_graph_backend` reads those nodes straight from the buffer without telling the backend, and nothing in the graph says they are wanted.
+
+A split graph is different, and is covered without the variable. A split is a `ggml_graph_view`, so `use_counts` still holds the whole graph's reference counts; a tensor whose count exceeds the references in the split at hand is read by a later split and is kept. That matters because llama.cpp only copies a cross-split input when the two splits sit on different backends, so two splits on `TPU0` share the tensor and nothing else would flag it.
 
 ## Status
 
 **Nothing on this branch has been run on a TPU.** Every check below ran on a workstation with the `jax`
-executor on the CPU through XLA (2026-12-08, jax 0.12.1, llama.cpp `8bb3cf0d2`, `GGML_TPU_QUANT=packed`):
+executor on the CPU through XLA (2026-12-08, jax 0.12.1, llama.cpp `74e7f44650`, `GGML_TPU_QUANT=packed`):
 
 | Check | Result |
 | --- | --- |
-| `test-backend-ops -b TPU0`, whole suite with `GGML_TPU_MATERIALIZE_ALL=1` | 7150/7151 |
-| `tpu-regress`, 10 graph patterns | 10/10, worst relative error 1.5e-05 |
-| `test-backend-ops -b TPU0` for the ops `qwen4exp` adds: `MUL_MAT_ID`, `ARGSORT`, `TOP_K`, `ADD_ID`, `FILL`, `REPEAT`, `CUMSUM`, `SOFTPLUS`, `ggml_cast`, IM-RoPE | all pass |
+| `test-backend-ops -b TPU0`, whole suite with `GGML_TPU_MATERIALIZE_ALL=1` | 10210/10210 |
+| `tpu-regress`, 11 graph patterns | 11/11, worst relative error 8.4e-04 on the 41-layer stack (tolerance 3.1e-03) |
+| `test-backend-ops -b TPU0` for the ops `qwen4exp` adds: `MUL_MAT_ID`, `ARGSORT`, `TOP_K`, `TOP_K_MASK`, `ADD_ID`, `FILL`, `REPEAT`, `CUMSUM`, `SOFTPLUS`, `ggml_cast`, IM-RoPE | all pass; `TOP_K_MASK` 34/34, two `nh>1` shapes unsupported |
 | a dense model end to end, `Qwen2.5-0.5B-Instruct` Q4_K_M through `llama-completion` and `tpu-compare` | 15 tokens generated at 2.42 tok/s; argmax agreement 9/9, worst nmse 1.278e-03; no unsupported op |
 | 41 stacked `qwen4exp` layers, the model's `block_count` | one program, no scheduler split: 2378 nodes, 657 inputs, 83 outputs, 1,449,399 bytes, compiled in 0.97 s |
+| the whole reduced `qwen4exp` model end to end, `llama-completion -dev TPU0`, 8 tokens | 4 scheduler splits and 2 device programs per token; the larger program is 4786 nodes, 900 inputs, 91 outputs, 7,128,253 bytes, compiled in 3.96 s; 6 programs compiled in 12.6 s over the run, 0.39 tok/s |
 | the programs a whole dense run compiles, `Qwen2.5-0.5B-Instruct` Q4_K_M through `llama-completion -dev TPU0` with `GGML_TPU_DUMP_DIR` | 3: a 2-token warmup, the 5-token prefill and one 1-token decode program that every later step reuses, so the KV cache growing does not force a compile per token |
 
-The one failure is `SUM` on a permuted tensor whose total lands near zero: relative error 0.24 against a 1e-7 tolerance, and it changes between runs. The CPU sums in double precision, so there is nothing to compare against.
+`test-backend-ops` at this pin also builds the scaled `MUL_MAT` / `MUL_MAT_ID` variants and the `GATED_DELTA_NET`
+replay; both are rejected in `supports_op` and run on the CPU. The one failure this branch used to carry — `SUM`
+on a permuted tensor whose total lands near zero — no longer appears at this pin.
 
 `qwen4exp`'s own operations — `SSM_CONV`, `GATED_DELTA_NET`, `LIGHTNING_INDEXER`, `DSV4_HC_PRE`,
-`DSV4_HC_POST` — are lowered and tested, so they no longer force the scheduler to split the graph around the
-30 recurrent layers. The 41-layer stack above omits the MoE FFN, the per-layer embedding module and the 11
-attention layers.
+`DSV4_HC_POST`, `TOP_K_MASK` — are lowered and tested, so they no longer force the scheduler to split the graph
+around the 30 recurrent layers or the 11 attention layers. The 41-layer stack above omits the MoE FFN, the
+per-layer embedding module and the 11 attention layers.
 
 Not done:
 
-- **The real model's graph has never been lowered end to end**, because the weights are 22.8 GiB and there
-  is no TPU on the development machine. Whether the scheduler splits it, how many programs it produces, how
-  long XLA takes to compile them on a v6e-1 and how much HBM libtpu reserves are unknown until the notebook
-  runs.
+- **The real 22.8 GiB model has never been loaded**, because there is no TPU on the development machine and
+  the file does not fit in its RAM. A reduced-size GGUF with the same `qwen4exp` architecture — 41 layers,
+  the MoE FFN, the per-layer-embedding module, the 11 attention layers with the lightning indexer, the
+  hyper-connections, the 30 recurrent layers, 8 experts with 2 used, the real per-tensor quant types, weights
+  zeroed — has been run end to end through `llama-completion -dev TPU0`: 4 scheduler splits (CPU embeddings,
+  `TPU0`, CPU `im2col`, `TPU0`) and 2 device programs. Whether the scheduler splits the real graph the same
+  way, how long XLA takes to compile its programs on a v6e-1 and how much HBM libtpu reserves are unknown
+  until the notebook runs.
 - **Keeping weights on the host has never been tried.** The `default` and `default + --cpu-moe` rows of the
   memory budget come from reading llama.cpp's loader; whether this backend's split graphs behave with
   CPU-resident weights, and what `--cpu-moe` costs in tokens per second, are unmeasured.
-- Flash attention (run with `-fa off`), ALiBi, attention sinks, convolutions, pooling, `im2col`, the other state-space ops (`SSM_SCAN`, `GATED_LINEAR_ATTN`, `RWKV_WKV6`, `RWKV_WKV7`) and vision RoPE are not lowered. Normal, NeoX, M-RoPE and IM-RoPE are.
+- Flash attention (run with `-fa off`), ALiBi, attention sinks, convolutions, pooling, `im2col`, the other state-space ops (`SSM_SCAN`, `GATED_LINEAR_ATTN`, `RWKV_WKV6`, `RWKV_WKV7`) and vision RoPE are not lowered. Normal, NeoX, M-RoPE and IM-RoPE are. `qwen4exp`'s per-layer-embedding module uses `im2col`, so the scheduler runs that one node on the CPU and splits the graph around it; the split is handled, but the round trip to the host costs time.
 
 ## Scripts
 
 | Script | What it does |
 | --- | --- |
-| `scripts/setup-tpu-vm.sh [llama.cpp commit]` | installs `jax[tpu]`, checks out llama.cpp at the commit (default `7182ef71e`) and builds both trees on a TPU VM |
+| `scripts/setup-tpu-vm.sh [llama.cpp commit]` | installs `jax[tpu]`, checks out llama.cpp at the commit (default `74e7f44650`) and builds both trees on a TPU VM |
 | `scripts/build-release.sh [llama.cpp commit]` | builds the prebuilt tarball: `llama-server` plus `libggml-tpu.so`, `pjrt` only |

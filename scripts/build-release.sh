@@ -6,7 +6,7 @@
 # llama.cpp gets one patch, scripts/llama.cpp-kv-full.patch (LLAMA_KV_FULL).
 # usage: bash scripts/build-release.sh [llama.cpp commit]     -> ~/ggml-tpu-<commit>-linux-x86_64.tar.gz
 set -euo pipefail
-LCPP=${1:-7182ef71e}
+LCPP=${1:-74e7f44650}
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 REV=$(git -C "$SRC" rev-parse --short HEAD)
 W=$(mktemp -d)
