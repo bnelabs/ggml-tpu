@@ -55,6 +55,12 @@ static std::vector<float> run(const Case & c, std::vector<ggml_backend_t> backen
             }
             std::vector<float> v(ggml_nelements(t));
             for (size_t i = 0; i < v.size(); i++) v[i] = (float) sin(0.37 * (double) i + 1.3 * (double) k + 0.1 * r);
+            if (t->type == GGML_TYPE_F16) {  // attention masks are f16
+                std::vector<ggml_fp16_t> h(v.size());
+                for (size_t i = 0; i < v.size(); i++) h[i] = ggml_fp32_to_fp16(v[i]);
+                ggml_backend_tensor_set(t, h.data(), 0, h.size() * sizeof(ggml_fp16_t));
+                continue;
+            }
             ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
         }
         ok = ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
@@ -81,10 +87,112 @@ static ggml_tensor * input1(ggml_context * ctx, Built & b, int64_t n0) {
     return t;
 }
 
+static ggml_tensor * input3(ggml_context * ctx, Built & b, int64_t n0, int64_t n1, int64_t n2) {
+    ggml_tensor * t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n0, n1, n2);
+    b.inputs.push_back(t);
+    return t;
+}
+
+static ggml_tensor * mask(ggml_context * ctx, Built & b, int64_t n0, int64_t n1) {
+    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n0, n1);
+    b.inputs.push_back(t);
+    return t;
+}
+
 static ggml_tensor * row_idx(ggml_context * ctx, Built & b, int64_t n) {
     ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
     b.inputs.push_back(t);
     return t;
+}
+
+// qwen4exp's build_layer_attn_linear as llama.cpp builds it (models/qwen4exp.cpp, models/delta-net-base.cpp):
+// the wqkv/z/beta/alpha projections, the conv state gather + concat and its write-back, ssm_conv + silu, the
+// strided q/k/v views, build_gdn_l2_norm (rms_norm + scale), the sigmoid beta and softplus gate, the fused gated
+// delta net with K = 1, the new state copied into the recurrent cache, the sigmoid-gated rms norm and the output
+// matmul. num_k_heads != num_v_heads, so the fused path also exercises the head tiling.
+// cur: [64, 8] f32 -> [64, 8]
+static ggml_tensor * recurrent_layer(Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf,
+                                     ggml_tensor * cur) {
+    const int64_t n_embd = 64, head_dim = 32, num_k_heads = 2, num_v_heads = 4, d_conv = 4;
+    const int64_t n_seq_tokens = 4, n_seqs = 2, n_tokens = n_seq_tokens * n_seqs;
+    const int64_t d_inner       = head_dim * num_v_heads;
+    const int64_t conv_channels = head_dim * num_k_heads * 2 + head_dim * num_v_heads;
+    const int64_t state_cols    = d_conv - 1;
+    const int64_t n_embd_r      = state_cols * conv_channels;
+    const int64_t n_embd_s      = head_dim * head_dim * num_v_heads;
+    const float   eps           = 1e-6f;
+
+    // build_qkvz
+    ggml_tensor * qkv_mixed = ggml_mul_mat(ctx, input(ci, b, n_embd, conv_channels), cur);
+    qkv_mixed = ggml_reshape_3d(ctx, qkv_mixed, conv_channels, n_seq_tokens, n_seqs);
+    ggml_tensor * z = ggml_mul_mat(ctx, input(ci, b, n_embd, d_inner), cur);
+
+    ggml_tensor * beta = ggml_mul_mat(ctx, input(ci, b, n_embd, num_v_heads), cur);
+    beta = ggml_reshape_4d(ctx, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+    beta = ggml_sigmoid(ctx, beta);
+
+    ggml_tensor * alpha = ggml_mul_mat(ctx, input(ci, b, n_embd, num_v_heads), cur);
+    alpha = ggml_reshape_3d(ctx, alpha, num_v_heads, n_seq_tokens, n_seqs);
+    alpha = ggml_softplus(ctx, ggml_add(ctx, alpha, input1(ci, b, num_v_heads)));
+    ggml_tensor * gate = ggml_reshape_4d(ctx, ggml_mul(ctx, alpha, input1(ci, b, num_v_heads)),
+                                         1, num_v_heads, n_seq_tokens, n_seqs);
+
+    // build_conv_state_at: gather this layer's rows, concat with the new tokens, keep the tail in the cache
+    ggml_tensor * conv_states_all = input(ci, b, n_embd_r, n_seqs);
+    ggml_tensor * rows            = row_idx(ci, b, n_seqs);
+    ggml_tensor * conv_state      = ggml_reshape_3d(ctx, ggml_get_rows(ctx, conv_states_all, rows),
+                                                    state_cols, conv_channels, n_seqs);
+    ggml_tensor * conv_input      = ggml_concat(ctx, conv_state, ggml_transpose(ctx, qkv_mixed), 0);
+    {
+        const int64_t s_idx = conv_input->ne[0] - state_cols;  // slot 0 of n_rs_seq + 1, kv_head 0
+        ggml_tensor * tail = ggml_view_3d(ctx, conv_input, state_cols, conv_channels, n_seqs,
+                                          conv_input->nb[1], conv_input->nb[2],
+                                          ggml_row_size(conv_input->type, s_idx));
+        ggml_tensor * dst  = ggml_view_2d(ctx, conv_states_all, n_embd_r, n_seqs, conv_states_all->nb[1], 0);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_cont(ctx, tail), dst));
+    }
+
+    // build_rs for the ssm state
+    ggml_tensor * ssm_states_all = input(ci, b, n_embd_s, n_seqs);
+    ggml_tensor * state          = ggml_reshape_4d(ctx, ggml_get_rows(ctx, ssm_states_all, rows),
+                                                   head_dim, head_dim, num_v_heads, n_seqs);
+
+    ggml_tensor * conv_out = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_input, input(ci, b, d_conv, conv_channels)));
+    const int64_t nb1_qkv  = ggml_row_size(conv_out->type, conv_channels);
+    ggml_tensor * q_conv = ggml_view_4d(ctx, conv_out, head_dim, num_k_heads, n_seq_tokens, n_seqs,
+                                       ggml_row_size(conv_out->type, head_dim), nb1_qkv, nb1_qkv * n_seq_tokens, 0);
+    ggml_tensor * k_conv = ggml_view_4d(ctx, conv_out, head_dim, num_k_heads, n_seq_tokens, n_seqs,
+                                       ggml_row_size(conv_out->type, head_dim), nb1_qkv, nb1_qkv * n_seq_tokens,
+                                       head_dim * num_k_heads * ggml_element_size(conv_out));
+    ggml_tensor * v_conv = ggml_view_4d(ctx, conv_out, head_dim, num_v_heads, n_seq_tokens, n_seqs,
+                                       ggml_row_size(conv_out->type, head_dim), nb1_qkv, nb1_qkv * n_seq_tokens,
+                                       ggml_row_size(conv_out->type, 2 * head_dim * num_k_heads));
+
+    // build_gdn_l2_norm: rms_norm with eps / n, then 1 / sqrt(n)
+    const float l2 = 1.0f / sqrtf((float) head_dim);
+    q_conv = ggml_scale(ctx, ggml_rms_norm(ctx, q_conv, eps / (float) head_dim), l2);
+    k_conv = ggml_scale(ctx, ggml_rms_norm(ctx, k_conv, eps / (float) head_dim), l2);
+
+    // build_recurrent_attn with n_rs_seq == 0: fused delta net, K = 1, new state copied into the cache
+    ggml_tensor * result = ggml_gated_delta_net(ctx, q_conv, k_conv, v_conv, gate, beta, state, /*K=*/1);
+    ggml_tensor * output = ggml_view_4d(ctx, result, head_dim, num_v_heads, n_seq_tokens, n_seqs,
+                                       ggml_row_size(result->type, head_dim),
+                                       ggml_row_size(result->type, head_dim * num_v_heads),
+                                       ggml_row_size(result->type, head_dim * num_v_heads * n_seq_tokens), 0);
+    ggml_tensor * new_state = ggml_view_4d(ctx, result, head_dim, head_dim, num_v_heads, n_seqs,
+                                          ggml_row_size(result->type, head_dim),
+                                          ggml_row_size(result->type, head_dim * head_dim),
+                                          ggml_row_size(result->type, head_dim * head_dim * num_v_heads),
+                                          ggml_row_size(result->type, head_dim * num_v_heads * n_seq_tokens * n_seqs));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state,
+                                           ggml_view_2d(ctx, ssm_states_all, n_embd_s, n_seqs, ssm_states_all->nb[1], 0)));
+
+    // build_norm_gated: rms_norm * weight * sigmoid(z)
+    ggml_tensor * z_2d   = ggml_reshape_4d(ctx, z, head_dim, num_v_heads, n_seq_tokens, n_seqs);
+    ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, output, eps), input1(ci, b, head_dim));
+    ggml_tensor * gated  = ggml_mul(ctx, normed, ggml_sigmoid(ctx, z_2d));
+    ggml_tensor * final  = ggml_reshape_3d(ctx, gated, d_inner, n_seq_tokens, n_seqs);
+    return ggml_reshape_2d(ctx, ggml_mul_mat(ctx, input(ci, b, d_inner, n_embd), final), n_embd, n_tokens);
 }
 
 int main(int argc, char ** argv) {
@@ -156,94 +264,77 @@ int main(int argc, char ** argv) {
                  b.out = ggml_add(ctx, b.out, ggml_view_2d(ctx, down, n_embd, n_tokens, down->nb[2], i * down->nb[1]));
              }
          }},
-        // qwen4exp's build_layer_attn_linear as llama.cpp builds it (models/qwen4exp.cpp, models/delta-net-base.cpp):
-        // the wqkv/z/beta/alpha projections, the conv state gather + concat and its write-back, ssm_conv + silu, the
-        // strided q/k/v views, build_gdn_l2_norm (rms_norm + scale), the sigmoid beta and softplus gate, the fused
-        // gated delta net with K = 1, the new state copied into the recurrent cache, the sigmoid-gated rms norm and
-        // the output matmul. num_k_heads != num_v_heads, so the fused path also exercises the head tiling.
+        // the recurrent layer on its own, see recurrent_layer() for what it builds
         {"qwen4exp recurrent layer", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
-             const int64_t n_embd = 64, head_dim = 32, num_k_heads = 2, num_v_heads = 4, d_conv = 4;
-             const int64_t n_seq_tokens = 4, n_seqs = 2, n_tokens = n_seq_tokens * n_seqs;
-             const int64_t d_inner       = head_dim * num_v_heads;
-             const int64_t conv_channels = head_dim * num_k_heads * 2 + head_dim * num_v_heads;
-             const int64_t state_cols    = d_conv - 1;
-             const int64_t n_embd_r      = state_cols * conv_channels;
-             const int64_t n_embd_s      = head_dim * head_dim * num_v_heads;
-             const float   eps           = 1e-6f;
+             b.out = recurrent_layer(b, ci, ctx, gf, input(ci, b, 64, 8));
+         }},
+        // qwen4exp's hyper-connection layer as llama.cpp builds it (models/qwen4exp.cpp, build_hc_mix and
+        // build_hc_combine): the gated pre-mix of the hc streams into the block input, and the post-combine that
+        // writes the block output back into every stream with a sigmoid-gated weight (comb == NULL)
+        {"qwen4exp hyper-connection layer", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph *) {
+             const int64_t n_embd = 64, hc = 2, n_tokens = 8, hc_dim = n_embd * hc, rank = 16;
+
+             ggml_tensor * x  = input3(ci, b, n_embd, hc, n_tokens);  // the residual streams
+             ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), input(ci, b, n_embd, hc));
+             xn = ggml_reshape_2d(ctx, xn, hc_dim, n_tokens);
+
+             ggml_tensor * lo = ggml_mul_mat(ctx, input(ci, b, hc_dim, rank), xn);  // build_lora_mm(w_down)
+             lo = ggml_silu(ctx, ggml_scale(ctx, lo, 1.0f / (float) hc));
+             ggml_tensor * gate = ggml_mul_mat(ctx, input(ci, b, rank, hc_dim), lo);  // build_lora_mm(w_up)
+
+             ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx,
+                                                          ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                                                          ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens),
+                                                          1.0f / (float) hc);
+
+             // the block the streams feed, then build_hc_combine
+             ggml_tensor * block_out = ggml_mul_mat(ctx, input(ci, b, n_embd, n_embd), mixed);
+             ggml_tensor * w         = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, input(ci, b, hc, n_tokens),
+                                                                                    1.0f / (float) hc)), 2.0f);
+             b.out = ggml_dsv4_hc_post(ctx, block_out, x, w, nullptr);
+         }},
+        // qwen4exp's lightning indexer block as llama.cpp builds it (models/qwen4exp.cpp): the q projection, its
+        // rms norm and rope, the prescaled head weights, the rectified per-head scores over the pooled keys and the
+        // f16 pool mask, then top_k over the scores
+        {"qwen4exp lightning indexer", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
+             const int64_t n_embd = 64, idx_dim = 32, n_idx_h = 4, n_tokens = 8, n_pool = 12, n_top_pool = 4;
 
              ggml_tensor * cur = input(ci, b, n_embd, n_tokens);
+             ggml_tensor * q   = ggml_mul_mat(ctx, input(ci, b, n_embd, idx_dim * n_idx_h), cur);
+             q = ggml_reshape_3d(ctx, q, idx_dim, n_idx_h, n_tokens);
+             q = ggml_mul(ctx, ggml_rms_norm(ctx, q, 1e-6f), input1(ci, b, idx_dim));
+             q = ggml_rope_multi(ctx, q, row_idx(ci, b, n_tokens), nullptr, (int) idx_dim, nullptr,
+                                 GGML_ROPE_TYPE_NORMAL, 128, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
 
-             // build_qkvz
-             ggml_tensor * qkv_mixed = ggml_mul_mat(ctx, input(ci, b, n_embd, conv_channels), cur);
-             qkv_mixed = ggml_reshape_3d(ctx, qkv_mixed, conv_channels, n_seq_tokens, n_seqs);
-             ggml_tensor * z = ggml_mul_mat(ctx, input(ci, b, n_embd, d_inner), cur);
+             ggml_tensor * weights = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_idx_h, n_tokens),
+                                              1.0f / sqrtf((float) idx_dim));
+             ggml_tensor * pooled  = input3(ci, b, idx_dim, 1, n_pool);
+             ggml_tensor * score   = ggml_lightning_indexer(ctx, q, pooled, weights, mask(ci, b, n_pool, n_tokens));
+             ggml_build_forward_expand(gf, ggml_top_k(ctx, score, n_top_pool));
+             b.out = score;
+         }},
+        // a whole qwen4exp layer as llama.cpp builds it: build_hc_mix feeds the recurrent block, build_hc_combine
+        // writes its output back into the hc streams. One program, so no op in the layer falls back to the CPU
+        {"qwen4exp layer (hc + recurrent + hc)", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
+             const int64_t n_embd = 64, hc = 2, n_tokens = 8, hc_dim = n_embd * hc, rank = 16;
 
-             ggml_tensor * beta = ggml_mul_mat(ctx, input(ci, b, n_embd, num_v_heads), cur);
-             beta = ggml_reshape_4d(ctx, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
-             beta = ggml_sigmoid(ctx, beta);
+             ggml_tensor * x  = input3(ci, b, n_embd, hc, n_tokens);
+             ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), input(ci, b, n_embd, hc));
+             xn = ggml_reshape_2d(ctx, xn, hc_dim, n_tokens);
 
-             ggml_tensor * alpha = ggml_mul_mat(ctx, input(ci, b, n_embd, num_v_heads), cur);
-             alpha = ggml_reshape_3d(ctx, alpha, num_v_heads, n_seq_tokens, n_seqs);
-             alpha = ggml_softplus(ctx, ggml_add(ctx, alpha, input1(ci, b, num_v_heads)));
-             ggml_tensor * gate = ggml_reshape_4d(ctx, ggml_mul(ctx, alpha, input1(ci, b, num_v_heads)),
-                                                  1, num_v_heads, n_seq_tokens, n_seqs);
+             ggml_tensor * lo = ggml_mul_mat(ctx, input(ci, b, hc_dim, rank), xn);
+             lo = ggml_silu(ctx, ggml_scale(ctx, lo, 1.0f / (float) hc));
+             ggml_tensor * gate = ggml_mul_mat(ctx, input(ci, b, rank, hc_dim), lo);
 
-             // build_conv_state_at: gather this layer's rows, concat with the new tokens, keep the tail in the cache
-             ggml_tensor * conv_states_all = input(ci, b, n_embd_r, n_seqs);
-             ggml_tensor * rows            = row_idx(ci, b, n_seqs);
-             ggml_tensor * conv_state      = ggml_reshape_3d(ctx, ggml_get_rows(ctx, conv_states_all, rows),
-                                                             state_cols, conv_channels, n_seqs);
-             ggml_tensor * conv_input      = ggml_concat(ctx, conv_state, ggml_transpose(ctx, qkv_mixed), 0);
-             {
-                 const int64_t s_idx = conv_input->ne[0] - state_cols;  // slot 0 of n_rs_seq + 1, kv_head 0
-                 ggml_tensor * tail = ggml_view_3d(ctx, conv_input, state_cols, conv_channels, n_seqs,
-                                                   conv_input->nb[1], conv_input->nb[2],
-                                                   ggml_row_size(conv_input->type, s_idx));
-                 ggml_tensor * dst  = ggml_view_2d(ctx, conv_states_all, n_embd_r, n_seqs, conv_states_all->nb[1], 0);
-                 ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_cont(ctx, tail), dst));
-             }
+             ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx,
+                                                          ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                                                          ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens),
+                                                          1.0f / (float) hc);
 
-             // build_rs for the ssm state
-             ggml_tensor * ssm_states_all = input(ci, b, n_embd_s, n_seqs);
-             ggml_tensor * state          = ggml_reshape_4d(ctx, ggml_get_rows(ctx, ssm_states_all, rows),
-                                                            head_dim, head_dim, num_v_heads, n_seqs);
-
-             ggml_tensor * conv_out = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_input, input(ci, b, d_conv, conv_channels)));
-             const int64_t nb1_qkv  = ggml_row_size(conv_out->type, conv_channels);
-             ggml_tensor * q_conv = ggml_view_4d(ctx, conv_out, head_dim, num_k_heads, n_seq_tokens, n_seqs,
-                                                ggml_row_size(conv_out->type, head_dim), nb1_qkv, nb1_qkv * n_seq_tokens, 0);
-             ggml_tensor * k_conv = ggml_view_4d(ctx, conv_out, head_dim, num_k_heads, n_seq_tokens, n_seqs,
-                                                ggml_row_size(conv_out->type, head_dim), nb1_qkv, nb1_qkv * n_seq_tokens,
-                                                head_dim * num_k_heads * ggml_element_size(conv_out));
-             ggml_tensor * v_conv = ggml_view_4d(ctx, conv_out, head_dim, num_v_heads, n_seq_tokens, n_seqs,
-                                                ggml_row_size(conv_out->type, head_dim), nb1_qkv, nb1_qkv * n_seq_tokens,
-                                                ggml_row_size(conv_out->type, 2 * head_dim * num_k_heads));
-
-             // build_gdn_l2_norm: rms_norm with eps / n, then 1 / sqrt(n)
-             const float l2 = 1.0f / sqrtf((float) head_dim);
-             q_conv = ggml_scale(ctx, ggml_rms_norm(ctx, q_conv, eps / (float) head_dim), l2);
-             k_conv = ggml_scale(ctx, ggml_rms_norm(ctx, k_conv, eps / (float) head_dim), l2);
-
-             // build_recurrent_attn with n_rs_seq == 0: fused delta net, K = 1, new state copied into the cache
-             ggml_tensor * result = ggml_gated_delta_net(ctx, q_conv, k_conv, v_conv, gate, beta, state, /*K=*/1);
-             ggml_tensor * output = ggml_view_4d(ctx, result, head_dim, num_v_heads, n_seq_tokens, n_seqs,
-                                                ggml_row_size(result->type, head_dim),
-                                                ggml_row_size(result->type, head_dim * num_v_heads),
-                                                ggml_row_size(result->type, head_dim * num_v_heads * n_seq_tokens), 0);
-             ggml_tensor * new_state = ggml_view_4d(ctx, result, head_dim, head_dim, num_v_heads, n_seqs,
-                                                   ggml_row_size(result->type, head_dim),
-                                                   ggml_row_size(result->type, head_dim * head_dim),
-                                                   ggml_row_size(result->type, head_dim * head_dim * num_v_heads),
-                                                   ggml_row_size(result->type, head_dim * num_v_heads * n_seq_tokens * n_seqs));
-             ggml_build_forward_expand(gf, ggml_cpy(ctx, new_state,
-                                                    ggml_view_2d(ctx, ssm_states_all, n_embd_s, n_seqs, ssm_states_all->nb[1], 0)));
-
-             // build_norm_gated: rms_norm * weight * sigmoid(z)
-             ggml_tensor * z_2d     = ggml_reshape_4d(ctx, z, head_dim, num_v_heads, n_seq_tokens, n_seqs);
-             ggml_tensor * normed   = ggml_mul(ctx, ggml_rms_norm(ctx, output, eps), input1(ci, b, head_dim));
-             ggml_tensor * gated    = ggml_mul(ctx, normed, ggml_sigmoid(ctx, z_2d));
-             ggml_tensor * final    = ggml_reshape_3d(ctx, gated, d_inner, n_seq_tokens, n_seqs);
-             b.out = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, input(ci, b, d_inner, n_embd), final), n_embd, n_tokens);
+             ggml_tensor * block_out = recurrent_layer(b, ci, ctx, gf, mixed);
+             ggml_tensor * w         = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, input(ci, b, hc, n_tokens),
+                                                                                    1.0f / (float) hc)), 2.0f);
+             b.out = ggml_dsv4_hc_post(ctx, block_out, x, w, nullptr);
          }},
     };
 
