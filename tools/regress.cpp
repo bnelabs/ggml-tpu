@@ -21,15 +21,17 @@ struct Built {
 struct Case {
     const char *                                            name;
     std::function<void(Built &, ggml_context *, ggml_context *, ggml_cgraph *)> build;  // (result, inputs ctx, ops ctx, graph)
+    int64_t                                                 n_tensors = 256;  // pool and graph size, for the deep cases
 };
 
-static std::vector<float> run(const Case & c, std::vector<ggml_backend_t> backends, int reps, bool & ok) {
+static std::vector<float> run(const Case & c, std::vector<ggml_backend_t> backends, int reps, bool & ok, double perturb = 0.0) {
     // inputs live in a buffer of the first backend, as weights do in llama.cpp, so the scheduler runs their users there
-    ggml_init_params ip = {ggml_tensor_overhead() * 256 + ggml_graph_overhead(), nullptr, true};
+    ggml_init_params ip = {ggml_tensor_overhead() * c.n_tensors + ggml_graph_overhead_custom(c.n_tensors, false),
+                           nullptr, true};
     ggml_context * ctx_in = ggml_init(ip);
     ggml_context * ctx_cpu = ggml_init(ip);
     ggml_context * ctx = ggml_init(ip);
-    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, c.n_tensors, false);
     Built b;
     b.cpu_ctx = ctx_cpu;
     c.build(b, ctx_in, ctx, gf);
@@ -38,7 +40,7 @@ static std::vector<float> run(const Case & c, std::vector<ggml_backend_t> backen
     ggml_set_output(b.out);
     ggml_build_forward_expand(gf, b.out);
     ggml_backend_sched_t sched =
-        ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), GGML_DEFAULT_GRAPH_SIZE, false, true);
+        ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), (size_t) c.n_tensors, false, true);
     std::vector<float> out(ggml_nelements(b.out));
     ok = true;
     // split and allocate once, then rerun the same graph with new inputs, as llama.cpp does when it reuses a graph
@@ -55,6 +57,7 @@ static std::vector<float> run(const Case & c, std::vector<ggml_backend_t> backen
             }
             std::vector<float> v(ggml_nelements(t));
             for (size_t i = 0; i < v.size(); i++) v[i] = (float) sin(0.37 * (double) i + 1.3 * (double) k + 0.1 * r);
+            if (perturb != 0.0) for (size_t i = 0; i < v.size(); i++) v[i] *= (float) (1.0 + perturb);
             if (t->type == GGML_TYPE_F16) {  // attention masks are f16
                 std::vector<ggml_fp16_t> h(v.size());
                 for (size_t i = 0; i < v.size(); i++) h[i] = ggml_fp32_to_fp16(v[i]);
@@ -336,6 +339,33 @@ int main(int argc, char ** argv) {
                                                                                     1.0f / (float) hc)), 2.0f);
              b.out = ggml_dsv4_hc_post(ctx, block_out, x, w, nullptr);
          }},
+        // 41 stacked copies of the layer above, the model's block_count. Node count and compile time
+        // scale with the layer count and not with the tensor sizes, so this sizes up the real run
+        {"qwen4exp 41-layer stack", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
+             const int64_t n_embd = 64, hc = 2, n_tokens = 8, hc_dim = n_embd * hc, rank = 16;
+             const int64_t n_layer = 41;
+
+             ggml_tensor * x = input3(ci, b, n_embd, hc, n_tokens);
+             for (int64_t il = 0; il < n_layer; il++) {
+                 ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), input(ci, b, n_embd, hc));
+                 xn = ggml_reshape_2d(ctx, xn, hc_dim, n_tokens);
+
+                 ggml_tensor * lo = ggml_mul_mat(ctx, input(ci, b, hc_dim, rank), xn);
+                 lo = ggml_silu(ctx, ggml_scale(ctx, lo, 1.0f / (float) hc));
+                 ggml_tensor * gate = ggml_mul_mat(ctx, input(ci, b, rank, hc_dim), lo);
+
+                 ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx,
+                                                              ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                                                              ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens),
+                                                              1.0f / (float) hc);
+
+                 ggml_tensor * block_out = recurrent_layer(b, ci, ctx, gf, mixed);
+                 ggml_tensor * w         = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, input(ci, b, hc, n_tokens),
+                                                                                        1.0f / (float) hc)), 2.0f);
+                 x = ggml_dsv4_hc_post(ctx, block_out, x, w, nullptr);
+             }
+             b.out = x;
+         }, 8192},
     };
 
     const char * reps_env = getenv("REGRESS_REPS");  // runs per case (default 2)
@@ -346,15 +376,24 @@ int main(int argc, char ** argv) {
         bool wanted = argc < 2;
         for (int a = 1; a < argc; a++) wanted |= (size_t) atoi(argv[a]) == ci;
         if (!wanted) continue;
-        bool ok_ref = false, ok_tpu = false;
-        std::vector<float> ref = run(c, {cpu}, reps, ok_ref);
-        std::vector<float> got = run(c, {tpu, cpu}, reps, ok_tpu);
-        double err = 0;
+        bool ok_ref = false, ok_tpu = false, ok_pert = false;
+        std::vector<float> ref  = run(c, {cpu}, reps, ok_ref);
+        std::vector<float> pert = run(c, {cpu}, reps, ok_pert, 1.19e-7);  // one f32 ulp
+        std::vector<float> got  = run(c, {tpu, cpu}, reps, ok_tpu);
+        double err = 0, sens = 0;
+        if (ok_ref && ok_pert) {
+            for (size_t i = 0; i < ref.size(); i++) sens = fmax(sens, fabs((double) ref[i] - pert[i]) / (1.0 + fabs((double) ref[i])));
+        }
         if (ok_ref && ok_tpu) {
             for (size_t i = 0; i < ref.size(); i++) err = fmax(err, fabs((double) ref[i] - got[i]) / (1.0 + fabs((double) ref[i])));
         }
-        const bool pass = ok_ref && ok_tpu && err < 1e-3;
-        printf("%zu %-34s %s  max rel err %.3g%s\n", ci, c.name, pass ? "OK  " : "FAIL", err, ok_tpu ? "" : " (compute failed)");
+        // a deep stack of untrained weights amplifies rounding by orders of magnitude, so the backend may differ
+        // from the reference by as much as the reference differs from itself under a one-ulp input change
+        const double tol = fmax(1e-3, 4.0 * sens);
+        const bool pass = ok_ref && ok_tpu && err < tol;
+        char note[160] = "";
+        if (tol > 1e-3) snprintf(note, sizeof(note), " (tolerance %.3g: one ulp of input moves the reference by %.3g)", tol, sens);
+        printf("%zu %-34s %s  max rel err %.3g%s%s\n", ci, c.name, pass ? "OK  " : "FAIL", err, ok_tpu ? "" : " (compute failed)", note);
         failed += !pass;
     }
     ggml_backend_free(tpu);
