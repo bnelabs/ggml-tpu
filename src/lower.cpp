@@ -313,6 +313,14 @@ bool supports_op(const ggml_tensor * op) {
             return s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 && op->ne[0] <= s0->ne[0];
         case GGML_OP_CUMSUM:
             return s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_is_contiguous(s0);
+        case GGML_OP_SSM_CONV: {
+            // sx {d_conv-1+n_t, d_inner, n_s}, kernel {d_conv, d_inner} -> {d_inner, n_t, n_s}
+            if (s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
+            if (s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1 || op->ne[3] != 1) return false;
+            const int64_t d_conv = s1->ne[0];
+            return d_conv >= 1 && s0->ne[1] == s1->ne[1] && op->ne[0] == s1->ne[1] && op->ne[1] >= 1 &&
+                   s0->ne[0] == d_conv - 1 + op->ne[1] && s0->ne[2] == op->ne[2];
+        }
         default:
             return false;
     }
@@ -719,6 +727,7 @@ private:
     V op_get_rows(const ggml_tensor * X);
     V op_set_rows(const ggml_tensor * X);
     V op_soft_max(const ggml_tensor * X);
+    V op_ssm_conv(const ggml_tensor * X);
     V op_glu(const ggml_tensor * X);
     V op_unary(const ggml_tensor * X);
 };
@@ -999,6 +1008,24 @@ V Lowerer::op_soft_max(const ggml_tensor * X) {
     return b_.div(e, s);
 }
 
+V Lowerer::op_ssm_conv(const ggml_tensor * X) {
+    // depthwise causal conv1d: out[s, t, c] = sum_k x[s, c, t + k] * w[c, k]
+    const ggml_tensor * sx = X->src[0];
+    const ggml_tensor * c  = X->src[1];
+    const int64_t d_conv = c->ne[0], d_inner = c->ne[1], n_t = X->ne[1], n_s = X->ne[2];
+
+    const V a = f32_value(sx);   // [1, n_s, d_inner, d_conv - 1 + n_t]
+    const V w = f32_value(c);    // [1, 1, d_inner, d_conv]
+
+    V acc;
+    for (int64_t k = 0; k < d_conv; k++) {
+        const V x  = b_.slice(a, {0, 0, 0, k}, {1, n_s, d_inner, k + n_t});
+        const V kw = b_.bcast_to(b_.slice(w, {0, 0, 0, k}, {1, 1, d_inner, k + 1}), x.sh);
+        acc = k ? b_.add(acc, b_.mul(x, kw)) : b_.mul(x, kw);
+    }
+    return b_.transpose(acc, {0, 1, 3, 2});   // [1, n_s, n_t, d_inner]
+}
+
 V Lowerer::op_glu(const ggml_tensor * X) {
     const int32_t swapped = ggml_get_op_params_i32(X, 1);
     V a, g;
@@ -1114,6 +1141,7 @@ V Lowerer::compute(const ggml_tensor * X) {
         case GGML_OP_UNARY:    return op_unary(X);
         case GGML_OP_GLU:      return op_glu(X);
         case GGML_OP_SOFT_MAX: return op_soft_max(X);
+        case GGML_OP_SSM_CONV: return op_ssm_conv(X);
         case GGML_OP_ROPE:     return op_rope(X);
         case GGML_OP_MUL_MAT:  return op_mul_mat(X);
         case GGML_OP_MUL_MAT_ID: return op_mul_mat_id(X);
