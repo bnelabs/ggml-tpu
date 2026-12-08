@@ -2,7 +2,7 @@
 
 An unofficial, out-of-tree ggml backend that runs llama.cpp models on Cloud TPUs through XLA. It is not part of llama.cpp and not made or endorsed by Google. It loads into an unmodified llama.cpp build (`GGML_BACKEND_PATH`) and shows up as device `TPU0`.
 
-This fork has one goal: run Qwen4-35B-A3B, a mixture-of-experts model, on a Colab v6e-1. The lowering is verified on the CPU through XLA. Nothing on this branch has been run on a v6e-1 yet, and a full offload is not possible yet — see [Status](#status).
+This fork has one goal: run Qwen4-35B-A3B, a mixture-of-experts model, on a Colab v6e-1. The lowering is verified on the CPU through XLA. **Nothing on this branch has been run on a TPU** — see [Status](#status).
 
 ## How it works
 
@@ -49,11 +49,33 @@ export GGML_TPU_PLATFORM=cpu JAX_PLATFORMS=cpu
 `notebooks/qwen4-35b-v6e-colab.ipynb` builds both trees on a Colab TPU runtime and runs `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` through the `pjrt` executor. The notebook itself has not been run.
 
 v6e-1 is a paid-tier accelerator (a free account gets v5e-1). The runtime advertises 172 GiB of host RAM, which
-this backend needs: it keeps a host copy of every device buffer, so 24.3 GB of weights is held twice. Colab
+this backend needs: it keeps a host copy of every device buffer, so 22.8 GiB of weights is held twice. Colab
 ships `jax==0.11.2` with `libtpu==0.0.50`; `pip install "jax[tpu]"` would downgrade `libtpu` to 0.0.48 and
 break the `pjrt` executor, so build with what is installed.
 
-56.4 B parameters in 912 tensors, measured from the GGUF tensor headers; `UD-IQ2_XS` is 24.3 GB of weights. In `bf16` the same weights would be about 113 GB, so on a v6e-1 the default `GGML_TPU_QUANT` does not fit and `packed` is the only usable mode. `UD-Q2_K_XL` (27.5 GB) fits with little room to spare; `UD-Q3_K_XL` and everything larger do not fit 31.25 GiB of usable HBM.
+56.4 B parameters in 912 tensors, measured from the GGUF tensor headers; `UD-IQ2_XS` is 22.8 GiB of weights
+(the two shards are 24,474,366,240 bytes). In `bf16` the same weights would be about 113 GB, so on a v6e-1
+the default `GGML_TPU_QUANT` does not fit and `packed` is the only usable mode.
+
+### Memory budget
+
+Against 31.25 GiB of usable HBM, in `packed` mode:
+
+| Context | KV cache and state | Total | Headroom |
+| --- | --- | --- | --- |
+| 2048 | 0.115 GiB | 22.909 GiB | 8.341 GiB |
+| 4096 | 0.169 GiB | 22.963 GiB | 8.287 GiB |
+| 8192 | 0.276 GiB | 23.070 GiB | 8.180 GiB |
+| 32768 | 0.921 GiB | 23.715 GiB | 7.535 GiB |
+| 131072 | 3.499 GiB | 26.293 GiB | 4.957 GiB |
+
+The cache is 28,160 B per context cell: 11 attention layers × (K and V, 2 heads × 256) × 2 B plus the
+indexer's K-only 11 × 256 × 2 B. The per-sequence state is 62.8 MiB of f32 recurrent state (30 layers) and
+0.28 MiB of per-layer-embedding conv state. The notebook derives all of it in a cell.
+
+One `MUL_MAT_ID` step gathers 36.5 MiB of expert weights per token per expert matrix, so
+`GGML_TPU_MMID_BUDGET_MB` of 256 / 512 / 1024 / 2048 gives 7 / 14 / 28 / 56 tokens per step. The headroom
+above does not include what libtpu and XLA reserve for themselves, which has not been measured.
 
 ## Environment variables
 
@@ -80,28 +102,37 @@ break the `pjrt` executor, so build with what is installed.
 ## Tests
 
 - `test-backend-ops -b TPU0 -o <OP>` compares one operation against llama.cpp's CPU backend. An all-caps `-o` entry is matched against `ggml_op_desc`, which for a unary tensor is the unary op name: `-o SOFTPLUS`.
-- `build/tpu-regress` runs whole graphs through `ggml_backend_sched` with the CPU as fallback, as llama.cpp does, and compares them with the CPU alone: an intermediate read by a CPU split, a read after an in-place write, a copy into a tensor nothing has written, a strided root copied from the CPU, and llama.cpp's `build_moe_ffn` as `qwen4exp` calls it.
+- `build/tpu-regress` runs whole graphs through `ggml_backend_sched` with the CPU as fallback, as llama.cpp does, and compares them with the CPU alone: an intermediate read by a CPU split, a read after an in-place write, a copy into a tensor nothing has written, a strided root copied from the CPU, llama.cpp's `build_moe_ffn` as `qwen4exp` calls it, and `qwen4exp`'s recurrent layer, hyper-connection layer, lightning indexer, one full layer and 41 of them stacked. The tolerance is 1e-3, widened to four times how far one f32 ulp of input moves the CPU reference, which a deep stack of untrained weights needs.
 - `build/tpu-compare -m model.gguf` loads one model twice, on the CPU and on this backend, feeds both the same tokens and compares the logits at every step.
 
 Two `test-backend-ops` cases compute a whole graph and then read nodes this backend drops — `MUL_MAT_ID_SHARED` and `TOPK_MOE` — so they need `GGML_TPU_MATERIALIZE_ALL=1`. Without it the read aborts and ends the run. `ggml_backend_compare_graph_backend` reads those nodes without telling the backend, and llama.cpp's scheduler passes split graphs that have no flagged output either, so there is no rule that keeps them by default.
 
 ## Status
 
-Verified on 2026-12-08 on the CPU through XLA (jax 0.12.1, llama.cpp `8bb3cf0d2`, `GGML_TPU_QUANT=packed`):
+**Nothing on this branch has been run on a TPU.** Every check below ran on a workstation with the `jax`
+executor on the CPU through XLA (2026-12-08, jax 0.12.1, llama.cpp `8bb3cf0d2`, `GGML_TPU_QUANT=packed`):
 
 | Check | Result |
 | --- | --- |
 | `test-backend-ops -b TPU0`, whole suite with `GGML_TPU_MATERIALIZE_ALL=1` | 7150/7151 |
-| `tpu-regress`, 5 graph patterns | 5/5, worst relative error 1.5e-05 |
+| `tpu-regress`, 10 graph patterns | 10/10, worst relative error 1.5e-05 |
 | `test-backend-ops -b TPU0` for the ops `qwen4exp` adds: `MUL_MAT_ID`, `ARGSORT`, `TOP_K`, `ADD_ID`, `FILL`, `REPEAT`, `CUMSUM`, `SOFTPLUS`, `ggml_cast`, IM-RoPE | all pass |
 | a dense model end to end, `Qwen2.5-0.5B-Instruct` Q4_K_M through `llama-completion` and `tpu-compare` | 15 tokens generated at 2.42 tok/s; argmax agreement 9/9, worst nmse 1.278e-03; no unsupported op |
+| 41 stacked `qwen4exp` layers, the model's `block_count` | one program, no scheduler split: 2378 nodes, 657 inputs, 83 outputs, 1,449,399 bytes, compiled in 0.97 s |
 
 The one failure is `SUM` on a permuted tensor whose total lands near zero: relative error 0.24 against a 1e-7 tolerance, and it changes between runs. The CPU sums in double precision, so there is nothing to compare against.
 
+`qwen4exp`'s own operations — `SSM_CONV`, `GATED_DELTA_NET`, `LIGHTNING_INDEXER`, `DSV4_HC_PRE`,
+`DSV4_HC_POST` — are lowered and tested, so they no longer force the scheduler to split the graph around the
+30 recurrent layers. The 41-layer stack above omits the MoE FFN, the per-layer embedding module and the 11
+attention layers.
+
 Not done:
 
-- Nothing on this branch has run on a v6e-1, or on any TPU.
-- A full offload is not possible. `GATED_DELTA_NET`, `SSM_CONV`, `LIGHTNING_INDEXER` and `DSV4_HC_PRE`/`DSV4_HC_POST` still run on the CPU, and llama.cpp's scheduler splits the graph around them, so each layer alternates between a TPU program and a CPU segment.
+- **The real model's graph has never been lowered end to end**, because the weights are 22.8 GiB and there
+  is no TPU on the development machine. Whether the scheduler splits it, how many programs it produces, how
+  long XLA takes to compile them on a v6e-1 and how much HBM libtpu reserves are unknown until the notebook
+  runs.
 - Flash attention (run with `-fa off`), ALiBi, attention sinks, convolutions, pooling, `im2col`, the other state-space ops (`SSM_SCAN`, `GATED_LINEAR_ATTN`, `RWKV_WKV6`, `RWKV_WKV7`) and vision RoPE are not lowered. Normal, NeoX, M-RoPE and IM-RoPE are.
 
 ## Scripts
