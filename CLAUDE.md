@@ -38,9 +38,8 @@ cd ~/ggml-tpu && cmake -S . -B build -DLLAMA_CPP_DIR=$HOME/llama.cpp -DLLAMA_CPP
 
 - The `pjrt` executor has no CPU plugin: anything touching `src/exec_pjrt.cpp` must be tested on a real TPU. TPUs cost money — don't provision one without asking.
 - Code reaches the VM by commit + push, then a git bundle (the VM has no GitHub credentials): `git bundle create b.bundle main`, `gcloud compute tpus tpu-vm scp b.bundle <node>:~/ggml-tpu.bundle ...`, then on the VM `git -C ~/ggml-tpu pull ~/ggml-tpu.bundle main`.
-- Start-up time is the project's main metric (target: a fast-booting Colab notebook). Compiles dominate it; `GGML_TPU_CACHE_DIR` persists compiled programs. Measure with `scripts/bootbench.sh`.
+- Start-up time is the project's main metric (target: a fast-booting Colab notebook). Compiles dominate it; `GGML_TPU_CACHE_DIR` persists compiled programs.
 - On the VM, `libtpu.so` is at `~/.local/lib/python3.10/site-packages/libtpu/libtpu.so` (pass via `GGML_TPU_LIBTPU`).
-- `scripts/serve.sh`, `scripts/bootbench.sh` and `scripts/drafter-test.sh` are written for the upstream test model (Gemma 4 E2B Q4_0); change their model paths before using them for anything else.
 - If a local `llama-server` build fails in the UI asset step, delete `~/llama.cpp/build-tpu/tools/ui/dist` (stale assets) and rebuild.
 
 ## Conventions

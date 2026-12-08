@@ -101,7 +101,4 @@ Not done:
 | Script | What it does |
 | --- | --- |
 | `scripts/setup-tpu-vm.sh [llama.cpp commit]` | installs `jax[tpu]`, checks out llama.cpp at the commit (default `7182ef71e`) and builds both trees on a TPU VM |
-| `scripts/serve.sh` | runs `llama-server` on the VM with the program cache on; it is written for the upstream test model (Gemma 4 E2B Q4_0), so point it at another GGUF before using it |
-| `scripts/bootbench.sh` | times launch-to-first-answer with an empty and a filled program cache |
 | `scripts/build-release.sh [llama.cpp commit]` | builds the prebuilt tarball: `llama-server` plus `libggml-tpu.so`, `pjrt` only |
-| `scripts/drafter-test.sh` | serves Gemma 4 E2B with and without a speculative-decoding drafter |
