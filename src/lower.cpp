@@ -323,6 +323,32 @@ bool supports_op(const ggml_tensor * op) {
             return d_conv >= 1 && s0->ne[1] == s1->ne[1] && op->ne[0] == s1->ne[1] && op->ne[1] >= 1 &&
                    s0->ne[0] == d_conv - 1 + op->ne[1] && s0->ne[2] == op->ne[2];
         }
+        case GGML_OP_GATED_DELTA_NET: {
+            for (int i = 0; i < 6; i++) {
+                if (!op->src[i] || op->src[i]->type != GGML_TYPE_F32) return false;
+            }
+            if (op->type != GGML_TYPE_F32) return false;
+            const ggml_tensor * v = op->src[2];
+            const int64_t S_v = v->ne[0], H = v->ne[1], T = v->ne[2], B = v->ne[3];
+            if (S_v < 1 || H < 1 || T < 1 || B < 1) return false;
+            // slots the op leaves unwritten (n_tokens < K) would have to keep the caller's bytes
+            const int64_t K = ggml_get_op_params_i32(op, 0);
+            if (K < 1 || K > T) return false;
+            // q/k may carry fewer heads (tiled) or fewer sequences (shared) than v
+            for (const ggml_tensor * x : {op->src[0], op->src[1]}) {
+                if (x->ne[0] != S_v || x->ne[2] != T) return false;
+                if (x->ne[1] < 1 || x->ne[1] > H || H % x->ne[1] != 0) return false;
+                if (x->ne[3] < 1 || x->ne[3] > B || B % x->ne[3] != 0) return false;
+            }
+            const ggml_tensor * g = op->src[3];
+            if (g->ne[0] != 1 && g->ne[0] != S_v) return false;
+            if (g->ne[1] != H || g->ne[2] != T || g->ne[3] != B) return false;
+            const ggml_tensor * beta = op->src[4];
+            if (beta->ne[0] != 1 || beta->ne[1] != H || beta->ne[2] != T || beta->ne[3] != B) return false;
+            const ggml_tensor * state = op->src[5];
+            if (state->ne[0] != S_v || state->ne[1] != S_v || state->ne[2] != H || state->ne[3] != B) return false;
+            return op->ne[0] == S_v * H && op->ne[1] == T * B + K * S_v * B && op->ne[2] == 1 && op->ne[3] == 1;
+        }
         default:
             return false;
     }
@@ -730,6 +756,7 @@ private:
     V op_set_rows(const ggml_tensor * X);
     V op_soft_max(const ggml_tensor * X);
     V op_ssm_conv(const ggml_tensor * X);
+    V op_gated_delta_net(const ggml_tensor * X);
     V op_l2_norm(const ggml_tensor * X);
     V op_glu(const ggml_tensor * X);
     V op_unary(const ggml_tensor * X);
@@ -1038,6 +1065,80 @@ V Lowerer::op_ssm_conv(const ggml_tensor * X) {
     return b_.transpose(acc, {0, 1, 3, 2});   // [1, n_s, n_t, d_inner]
 }
 
+V Lowerer::op_gated_delta_net(const ggml_tensor * X) {
+    // token-sequential scan; the state is a matrix M[j][i] per (sequence, head), i.e. shape4 [B, H, S_v, S_v]
+    const ggml_tensor * q = X->src[0], * k = X->src[1], * v = X->src[2], * g = X->src[3], * beta = X->src[4],
+                      * state = X->src[5];
+    const int64_t S_v = v->ne[0], H = v->ne[1], T = v->ne[2], B = v->ne[3];
+    const int64_t K = ggml_get_op_params_i32(X, 0);
+
+    // q/k may carry fewer heads (head iv1 reads head iv1 % n1) or fewer sequences (sequence iv3 reads iv3 / (B / n3))
+    auto expand = [&](const V & x, int64_t n3, int64_t n1) {
+        V r = x;
+        if (n1 < H) r = b_.reshape(b_.broadcast_in_dim(r, {n3, T, H / n1, n1, S_v}, {0, 1, 3, 4}), {n3, T, H, S_v});
+        if (n3 < B) r = b_.reshape(b_.broadcast_in_dim(r, {n3, B / n3, T, H, S_v}, {0, 2, 3, 4}), {B, T, H, S_v});
+        return r;
+    };
+
+    const V Q  = expand(f32_value(q), q->ne[3], q->ne[1]);   // [B, T, H, S_v]
+    const V Kk = expand(f32_value(k), k->ne[3], k->ne[1]);
+    const V Vv = f32_value(v);
+    const V G  = f32_value(g);                              // [B, T, H, 1 or S_v]
+    const V Bt = f32_value(beta);                           // [B, T, H, 1]
+
+    // the while regions are isolated, so everything the body reads has to be a carried value
+    std::vector<V> init = {f32_value(state), b_.splat(0, {B, T, H, S_v}, "f32")};
+    if (K > 1) init.push_back(b_.splat(0, {K, B, H, S_v, S_v}, "f32"));
+    init.push_back(b_.scalar(0, "i32"));            // t
+    init.push_back(Q);
+    init.push_back(Kk);
+    init.push_back(Vv);
+    init.push_back(G);
+    init.push_back(Bt);
+    init.push_back(b_.scalar(0, "i32"));
+    init.push_back(b_.scalar(1, "i32"));
+    init.push_back(b_.scalar((double) T, "i32"));
+
+    const size_t i_t    = K > 1 ? 3 : 2;
+    const size_t i_zero = i_t + 6, i_one = i_t + 7, i_n = i_t + 8;
+
+    const std::vector<V> out = b_.while_loop(
+        init, [&](const std::vector<V> & a) { return b_.compare("LT", a[i_t], a[i_n]); },
+        [&](const std::vector<V> & a) {
+            const V & t = a[i_t], & zero = a[i_zero];
+            auto token = [&](const V & x) { return b_.transpose(b_.dynamic_slice(x, {zero, t, zero, zero}, {B, 1, H, x.sh[3]}), {0, 2, 1, 3}); };
+            const V qt = token(a[i_t + 1]);                          // [B, H, 1, S_v]
+            const V kt = token(a[i_t + 2]);
+            const V vt = b_.reshape(token(a[i_t + 3]), {B, H, S_v}); // [B, H, S_v]
+            const V gt = token(a[i_t + 4]);                          // [B, H, 1, 1 or S_v]
+            const V bt = b_.reshape(token(a[i_t + 5]), {B, H, 1});
+
+            // M *= exp(g) (per-column for the vector gate, scalar otherwise)
+            V M = b_.mul(a[0], b_.bcast_to(b_.unary("exponential", gt), a[0].sh));
+            // delta = (v - M k) beta, M += delta k^T, attn = (M q) / sqrt(S_v)
+            const V delta = b_.mul(b_.sub(vt, b_.reduce(b_.mul(M, b_.bcast_to(kt, M.sh)), {3}, "add")),
+                                   b_.bcast_to(bt, vt.sh));
+            M = b_.add(M, b_.mul(b_.bcast_to(b_.reshape(delta, {B, H, S_v, 1}), M.sh), b_.bcast_to(kt, M.sh)));
+            const V attn = b_.mul_s(b_.reduce(b_.mul(M, b_.bcast_to(qt, M.sh)), {3}, "add"), 1.0 / std::sqrt((double) S_v));
+
+            std::vector<V> next = a;
+            next[0]   = M;
+            next[1]   = b_.dynamic_update_slice(a[1], b_.reshape(attn, {B, 1, H, S_v}), {zero, t, zero, zero});
+            next[i_t] = b_.add(t, a[i_one]);
+            if (K > 1) {
+                // slot 0 is the most recent state: token t writes slot T - 1 - t
+                const V slot = b_.sub(b_.scalar((double) (T - 1), "i32"), t);
+                next[2] = b_.dynamic_update_slice(a[2], b_.reshape(M, {1, B, H, S_v, S_v}), {slot, zero, zero, zero, zero});
+            }
+            return next;
+        });
+
+    // dst is one flat buffer: the attention scores, then K state snapshots
+    const V states = K > 1 ? out[2] : out[0];
+    const V flat   = b_.concat({b_.reshape(out[1], {out[1].nelem()}), b_.reshape(states, {states.nelem()})}, 0);
+    return b_.reshape(flat, shape4(X));
+}
+
 V Lowerer::op_glu(const ggml_tensor * X) {
     const int32_t swapped = ggml_get_op_params_i32(X, 1);
     V a, g;
@@ -1155,6 +1256,7 @@ V Lowerer::compute(const ggml_tensor * X) {
         case GGML_OP_GLU:      return op_glu(X);
         case GGML_OP_SOFT_MAX: return op_soft_max(X);
         case GGML_OP_SSM_CONV: return op_ssm_conv(X);
+        case GGML_OP_GATED_DELTA_NET: return op_gated_delta_net(X);
         case GGML_OP_ROPE:     return op_rope(X);
         case GGML_OP_MUL_MAT:  return op_mul_mat(X);
         case GGML_OP_MUL_MAT_ID: return op_mul_mat_id(X);

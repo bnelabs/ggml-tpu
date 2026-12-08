@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -53,6 +54,13 @@ public:
     V pad(const V & a, const V & padval, const Shape & lo, const Shape & hi);
     V concat(const std::vector<V> & xs, int dim);
     V dynamic_update_slice(const V & a, const V & upd, const std::vector<int64_t> & start);
+    V dynamic_update_slice(const V & a, const V & upd, const std::vector<V> & start);
+    V dynamic_slice(const V & a, const std::vector<V> & start, const Shape & slice_sizes);
+
+    // loop: the carried values keep their types; cond returns a 0-D i1, body returns the next carried values
+    std::vector<V> while_loop(const std::vector<V> & init,
+                              const std::function<V(const std::vector<V> &)> & cond,
+                              const std::function<std::vector<V>(const std::vector<V> &)> & body);
 
     // reductions: kind is "add" / "maximum" / "minimum"
     V reduce(const V & a, const std::vector<int64_t> & dims, const char * kind);

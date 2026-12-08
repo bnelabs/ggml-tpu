@@ -258,6 +258,90 @@ V Builder::dynamic_update_slice(const V & a, const V & upd, const std::vector<in
     return r;
 }
 
+V Builder::dynamic_update_slice(const V & a, const V & upd, const std::vector<V> & start) {
+    if (a.sh == upd.sh) return upd;
+    V r{fresh(), a.sh, a.et};
+    body_ << "    " << r.id << " = \"stablehlo.dynamic_update_slice\"(" << a.id << ", " << upd.id;
+    for (auto & i : start) body_ << ", " << i.id;
+    body_ << ") : (" << ttype(a) << ", " << ttype(upd);
+    for (auto & i : start) body_ << ", " << ttype(i);
+    body_ << ") -> " << ttype(r) << "\n";
+    return r;
+}
+
+V Builder::dynamic_slice(const V & a, const std::vector<V> & start, const Shape & slice_sizes) {
+    V r{fresh(), slice_sizes, a.et};
+    body_ << "    " << r.id << " = \"stablehlo.dynamic_slice\"(" << a.id;
+    for (auto & i : start) body_ << ", " << i.id;
+    body_ << ") {slice_sizes = " << arr(slice_sizes) << "} : (" << ttype(a);
+    for (auto & i : start) body_ << ", " << ttype(i);
+    body_ << ") -> " << ttype(r) << "\n";
+    return r;
+}
+
+std::vector<V> Builder::while_loop(const std::vector<V> & init,
+                                   const std::function<V(const std::vector<V> &)> & cond,
+                                   const std::function<std::vector<V>(const std::vector<V> &)> & body) {
+    auto block_args = [&](const std::vector<V> & vs) {
+        std::vector<V> args;
+        args.reserve(vs.size());
+        for (auto & v : vs) args.push_back(V{fresh(), v.sh, v.et});
+        return args;
+    };
+    auto declare = [&](const std::vector<V> & args) {
+        for (size_t i = 0; i < args.size(); i++) { if (i) body_ << ", "; body_ << args[i].id << ": " << ttype(args[i]); }
+    };
+
+    // the regions are emitted into their own streams so their ops stay inside the loop
+    const std::string outer = body_.str();
+    body_.str("");
+    std::vector<V> cargs = block_args(init);
+    const V pred = cond(cargs);
+    const std::string cond_ops = body_.str();
+    body_.str("");
+    std::vector<V> bargs = block_args(init);
+    const std::vector<V> next = body(bargs);
+    const std::string body_ops = body_.str();
+    body_.str("");
+
+    if (pred.sh.size() != 0 || pred.et != "i1") throw std::runtime_error("hlo while: condition must be a 0-D i1");
+    if (next.size() != init.size()) throw std::runtime_error("hlo while: body result count mismatch");
+    for (size_t i = 0; i < next.size(); i++) {
+        if (next[i].sh != init[i].sh || next[i].et != init[i].et) {
+            throw std::runtime_error("hlo while: carried value " + ttype(init[i]) + " became " + ttype(next[i]));
+        }
+    }
+
+    std::vector<V> res;
+    res.reserve(init.size());
+    for (auto & v : init) res.push_back(V{fresh(), v.sh, v.et});
+    body_ << "    ";
+    for (size_t i = 0; i < res.size(); i++) { if (i) body_ << ", "; body_ << res[i].id; }
+    body_ << " = \"stablehlo.while\"(";
+    for (size_t i = 0; i < init.size(); i++) { if (i) body_ << ", "; body_ << init[i].id; }
+    body_ << ") ({\n    ^bb0(";
+    declare(cargs);
+    body_ << "):\n" << cond_ops << "      \"stablehlo.return\"(" << pred.id << ") : (" << ttype(pred) << ") -> ()\n"
+          << "    }, {\n    ^bb0(";
+    declare(bargs);
+    body_ << "):\n" << body_ops << "      \"stablehlo.return\"(";
+    for (size_t i = 0; i < next.size(); i++) { if (i) body_ << ", "; body_ << next[i].id; }
+    body_ << ") : (";
+    for (size_t i = 0; i < next.size(); i++) { if (i) body_ << ", "; body_ << ttype(next[i]); }
+    body_ << ") -> ()\n    }) : (";
+    for (size_t i = 0; i < init.size(); i++) { if (i) body_ << ", "; body_ << ttype(init[i]); }
+    body_ << ") -> (";
+    for (size_t i = 0; i < res.size(); i++) { if (i) body_ << ", "; body_ << ttype(res[i]); }
+    body_ << ")\n";
+
+    // str(s) leaves the put pointer where it was on libc++, so rebuild the stream instead of assigning into it
+    const std::string loop = body_.str();
+    std::ostringstream merged;
+    merged << outer << loop;
+    body_.swap(merged);
+    return res;
+}
+
 V Builder::reduce(const V & a, const std::vector<int64_t> & dims, const char * kind) {
     double init = 0.0;
     std::string k = kind;
