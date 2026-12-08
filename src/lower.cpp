@@ -344,6 +344,22 @@ bool supports_op(const ggml_tensor * op) {
             }
             return true;
         }
+        case GGML_OP_LIGHTNING_INDEXER: {
+            // q {hsk, n_head, n_tokens, n_stream}, k {hsk, 1, n_kv, n_stream}, w {n_head, n_tokens, 1, n_stream},
+            // mask f16 {n_kv, n_tokens, 1, nm} with nm | n_stream -> {n_kv, n_tokens, 1, n_stream}
+            const ggml_tensor * q = op->src[0], * k = op->src[1], * w = op->src[2], * m = op->src[3];
+            if (!q || !k || !w || !m) return false;
+            if (q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || m->type != GGML_TYPE_F16 ||
+                op->type != GGML_TYPE_F32) {
+                return false;
+            }
+            if (!is_float(k->type) && !is_block_quant(k->type)) return false;
+            if (k->ne[1] != 1 || w->ne[2] != 1 || m->ne[2] != 1 || op->ne[2] != 1) return false;
+            if (q->ne[0] != k->ne[0] || q->ne[1] != w->ne[0] || q->ne[2] != w->ne[1]) return false;
+            if (q->ne[3] != k->ne[3] || k->ne[3] != w->ne[3] || w->ne[3] % m->ne[3] != 0) return false;
+            if (m->ne[0] != k->ne[2] || m->ne[1] != q->ne[2]) return false;
+            return op->ne[0] == k->ne[2] && op->ne[1] == q->ne[2] && op->ne[3] == q->ne[3];
+        }
         case GGML_OP_SSM_CONV: {
             // sx {d_conv-1+n_t, d_inner, n_s}, kernel {d_conv, d_inner} -> {d_inner, n_t, n_s}
             if (s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
@@ -787,6 +803,7 @@ private:
     V op_ssm_conv(const ggml_tensor * X);
     V op_dsv4_hc_pre(const ggml_tensor * X);
     V op_dsv4_hc_post(const ggml_tensor * X);
+    V op_lightning_indexer(const ggml_tensor * X);
     V op_gated_delta_net(const ggml_tensor * X);
     V op_l2_norm(const ggml_tensor * X);
     V op_glu(const ggml_tensor * X);
@@ -1132,6 +1149,21 @@ V Lowerer::op_dsv4_hc_post(const ggml_tensor * X) {
     return out;
 }
 
+V Lowerer::op_lightning_indexer(const ggml_tensor * X) {
+    // out[ik, t, s] = sum_h max(0, dot(q[:, h, t, s], k[:, 0, ik, s])) * w[h, t, s] + mask[ik, t, s % nm]
+    const ggml_tensor * q = X->src[0], * k = X->src[1], * w = X->src[2], * m = X->src[3];
+    const int64_t n_stream = q->ne[3], n_kv = k->ne[2], hsk = q->ne[0];
+
+    const V Q = f32(value(q));                                     // [n_stream, n_tokens, n_head, hsk]
+    const V K = b_.reshape(f32_value(k), {n_stream, n_kv, hsk});   // the single kv head carries no information
+    const V W = b_.transpose(f32(value(w)), {0, 2, 3, 1});         // [n_stream, n_tokens, n_head, 1]
+
+    V qk = b_.dot_general(Q, K, {0}, {0}, {3}, {2}, "f32", prec_.c_str());   // [n_stream, n_tokens, n_head, n_kv]
+    qk = b_.max(qk, b_.splat(0, qk.sh, qk.et));
+    const V score = b_.reshape(b_.reduce(b_.mul(qk, b_.bcast_to(W, qk.sh)), {2}, "add"), shape4(X));
+    return b_.add(score, tile(f32(value(m)), shape4(X)));
+}
+
 V Lowerer::op_gated_delta_net(const ggml_tensor * X) {
     // token-sequential scan; the state is a matrix M[j][i] per (sequence, head), i.e. shape4 [B, H, S_v, S_v]
     const ggml_tensor * q = X->src[0], * k = X->src[1], * v = X->src[2], * g = X->src[3], * beta = X->src[4],
@@ -1325,6 +1357,7 @@ V Lowerer::compute(const ggml_tensor * X) {
         case GGML_OP_SSM_CONV: return op_ssm_conv(X);
         case GGML_OP_DSV4_HC_PRE: return op_dsv4_hc_pre(X);
         case GGML_OP_DSV4_HC_POST: return op_dsv4_hc_post(X);
+        case GGML_OP_LIGHTNING_INDEXER: return op_lightning_indexer(X);
         case GGML_OP_GATED_DELTA_NET: return op_gated_delta_net(X);
         case GGML_OP_ROPE:     return op_rope(X);
         case GGML_OP_MUL_MAT:  return op_mul_mat(X);
