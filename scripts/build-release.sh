@@ -30,7 +30,6 @@ cp "$W/llama.cpp/build/bin/llama-server" "$W/$NAME/"
 cp -P "$W"/llama.cpp/build/bin/*.so* "$W/$NAME/"
 readelf -d "$W/tpu/libggml-tpu.so" | grep -q 'RUNPATH.*\[\$ORIGIN[]:]' || { echo "libggml-tpu.so RUNPATH does not start with \$ORIGIN"; exit 1; }
 cp "$W/tpu/libggml-tpu.so" "$W/$NAME/"
-cp "$SRC/ui/chat_ui.py" "$W/$NAME/"
 printf 'ggml-tpu %s\nllama.cpp %s + llama.cpp-kv-full.patch\nbuilt %s on %s\n' "$(git -C "$SRC" rev-parse HEAD)" \
     "$(git -C "$W/llama.cpp" rev-parse HEAD)" "$(date -u +%Y-%m-%dT%H:%MZ)" "$(. /etc/os-release; echo "$PRETTY_NAME")" > "$W/$NAME/VERSION"
 tar czf ~/"$NAME.tar.gz" -C "$W" "$NAME"

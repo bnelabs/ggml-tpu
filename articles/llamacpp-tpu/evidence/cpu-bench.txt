@@ -1,7 +1,0 @@
-# Captured 2026-11-19 on the TPU VM's host CPU (llama-server with the TPU backend idle in the background), llama.cpp 7182ef71e, no TPU backend loaded.
-24
-Model name:                         AMD EPYC 7B13
-| model                          |       size |     params | backend    | threads |            test |                  t/s |
-| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
-| gemma4 E2B Q4_0                |   2.43 GiB |     4.63 B | CPU        |      12 |           pp512 |        170.59 ± 0.11 |
-| gemma4 E2B Q4_0                |   2.43 GiB |     4.63 B | CPU        |      12 |           tg128 |         38.35 ± 0.05 |
