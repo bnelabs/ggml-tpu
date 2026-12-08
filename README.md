@@ -86,12 +86,14 @@ Verified on 2026-12-08 on the CPU through XLA (jax 0.12.1, llama.cpp `8bb3cf0d2`
 
 | Check | Result |
 | --- | --- |
+| `test-backend-ops -b TPU0`, whole suite with `GGML_TPU_MATERIALIZE_ALL=1` | 7150/7151 |
 | `tpu-regress`, 5 graph patterns | 5/5, worst relative error 1.5e-05 |
 | `test-backend-ops -b TPU0` for the ops `qwen4exp` adds: `MUL_MAT_ID`, `ARGSORT`, `TOP_K`, `ADD_ID`, `FILL`, `REPEAT`, `CUMSUM`, `SOFTPLUS`, `ggml_cast`, IM-RoPE | all pass |
 
+The one failure is `SUM` on a permuted tensor whose total lands near zero: relative error 0.24 against a 1e-7 tolerance, and it changes between runs. The CPU sums in double precision, so there is nothing to compare against.
+
 Not done:
 
-- The whole `test-backend-ops` suite has not been re-run to completion on this build.
 - Nothing on this branch has run on a v6e-1, or on any TPU.
 - A full offload is not possible. `GATED_DELTA_NET`, `SSM_CONV`, `LIGHTNING_INDEXER` and `DSV4_HC_PRE`/`DSV4_HC_POST` still run on the CPU, and llama.cpp's scheduler splits the graph around them, so each layer alternates between a TPU program and a CPU segment.
 - Flash attention (run with `-fa off`), ALiBi, attention sinks, convolutions, pooling, `im2col`, the other state-space ops (`SSM_SCAN`, `GATED_LINEAR_ATTN`, `RWKV_WKV6`, `RWKV_WKV7`) and vision RoPE are not lowered. Normal, NeoX, M-RoPE and IM-RoPE are.
