@@ -49,7 +49,8 @@ export GGML_TPU_PLATFORM=cpu JAX_PLATFORMS=cpu
 `notebooks/qwen4-35b-v6e-colab.ipynb` builds both trees on a Colab TPU runtime and runs `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` through the `pjrt` executor. The notebook itself has not been run.
 
 v6e-1 is a paid-tier accelerator (a free account gets v5e-1). The runtime advertises 172 GiB of host RAM, which
-this backend needs: it keeps a host copy of every device buffer, so 22.8 GiB of weights is held twice. Colab
+this backend needs: it keeps a host copy of every device buffer, so every weight that reaches the device is
+held twice. Colab
 ships `jax==0.11.2` with `libtpu==0.0.50`; `pip install "jax[tpu]"` would downgrade `libtpu` to 0.0.48 and
 break the `pjrt` executor, so build with what is installed.
 
@@ -59,23 +60,39 @@ the default `GGML_TPU_QUANT` does not fit and `packed` is the only usable mode.
 
 ### Memory budget
 
-Against 31.25 GiB of usable HBM, in `packed` mode:
+Against 31.25 GiB of usable HBM, in `packed` mode. How much of the 22.794 GiB of weights reaches the device is
+decided by two llama.cpp settings, not by this backend:
 
-| Context | KV cache and state | Total | Headroom |
-| --- | --- | --- | --- |
-| 2048 | 0.115 GiB | 22.909 GiB | 8.341 GiB |
-| 4096 | 0.169 GiB | 22.963 GiB | 8.287 GiB |
-| 8192 | 0.276 GiB | 23.070 GiB | 8.180 GiB |
-| 32768 | 0.921 GiB | 23.715 GiB | 7.535 GiB |
-| 131072 | 3.499 GiB | 26.293 GiB | 4.957 GiB |
+| Configuration | Device weights | Weights left on the host |
+| --- | --- | --- |
+| `--lazy-mode off` | 22.794 GiB | — |
+| default (`--lazy-mode auto`) | 12.064 GiB | 10.729 GiB, the n-gram table |
+| default + `--cpu-moe` | 2.158 GiB | 20.635 GiB, the n-gram table and the experts |
+
+`qwen4exp` creates `per_layer_token_embd` with `TENSOR_READ_LAZY`, and `--lazy-mode auto` — the default —
+lazy-reads marked tensors over 4 GiB into a CPU buffer, so the 10.729 GiB n-gram table is never uploaded and
+the `ggml_get_rows` that reads 16 of its rows per token runs on the CPU. `--cpu-moe` does the same for
+`ffn_gate_exps`, `ffn_up_exps` and `ffn_down_exps`, which are 9.906 GiB. **Neither row has been run**: both
+come from reading llama.cpp's loader, and neither has been tried against this backend.
+
+Headroom, by context length:
+
+| Context | KV cache and state | `--lazy-mode off` | default | default + `--cpu-moe` |
+| --- | --- | --- | --- | --- |
+| 2048 | 0.115 GiB | 8.341 GiB | 19.070 GiB | 28.976 GiB |
+| 4096 | 0.169 GiB | 8.287 GiB | 19.017 GiB | 28.923 GiB |
+| 8192 | 0.276 GiB | 8.180 GiB | 18.909 GiB | 28.815 GiB |
+| 32768 | 0.921 GiB | 7.535 GiB | 18.265 GiB | 28.171 GiB |
+| 131072 | 3.499 GiB | 4.957 GiB | 15.686 GiB | 25.592 GiB |
 
 The cache is 28,160 B per context cell: 11 attention layers × (K and V, 2 heads × 256) × 2 B plus the
 indexer's K-only 11 × 256 × 2 B. The per-sequence state is 62.8 MiB of f32 recurrent state (30 layers) and
 0.28 MiB of per-layer-embedding conv state. The notebook derives all of it in a cell.
 
 One `MUL_MAT_ID` step gathers 36.5 MiB of expert weights per token per expert matrix, so
-`GGML_TPU_MMID_BUDGET_MB` of 256 / 512 / 1024 / 2048 gives 7 / 14 / 28 / 56 tokens per step. The headroom
-above does not include what libtpu and XLA reserve for themselves, which has not been measured.
+`GGML_TPU_MMID_BUDGET_MB` of 256 / 512 / 1024 / 2048 gives 7 / 14 / 28 / 56 tokens per step; with
+`--cpu-moe` the experts never reach the device and it does not apply. The headroom above does not include
+what libtpu and XLA reserve for themselves, which has not been measured.
 
 ## Environment variables
 
@@ -119,6 +136,7 @@ executor on the CPU through XLA (2026-12-08, jax 0.12.1, llama.cpp `8bb3cf0d2`, 
 | `test-backend-ops -b TPU0` for the ops `qwen4exp` adds: `MUL_MAT_ID`, `ARGSORT`, `TOP_K`, `ADD_ID`, `FILL`, `REPEAT`, `CUMSUM`, `SOFTPLUS`, `ggml_cast`, IM-RoPE | all pass |
 | a dense model end to end, `Qwen2.5-0.5B-Instruct` Q4_K_M through `llama-completion` and `tpu-compare` | 15 tokens generated at 2.42 tok/s; argmax agreement 9/9, worst nmse 1.278e-03; no unsupported op |
 | 41 stacked `qwen4exp` layers, the model's `block_count` | one program, no scheduler split: 2378 nodes, 657 inputs, 83 outputs, 1,449,399 bytes, compiled in 0.97 s |
+| the programs a whole dense run compiles, `Qwen2.5-0.5B-Instruct` Q4_K_M through `llama-completion -dev TPU0` with `GGML_TPU_DUMP_DIR` | 3: a 2-token warmup, the 5-token prefill and one 1-token decode program that every later step reuses, so the KV cache growing does not force a compile per token |
 
 The one failure is `SUM` on a permuted tensor whose total lands near zero: relative error 0.24 against a 1e-7 tolerance, and it changes between runs. The CPU sums in double precision, so there is nothing to compare against.
 
@@ -133,6 +151,9 @@ Not done:
   is no TPU on the development machine. Whether the scheduler splits it, how many programs it produces, how
   long XLA takes to compile them on a v6e-1 and how much HBM libtpu reserves are unknown until the notebook
   runs.
+- **Keeping weights on the host has never been tried.** The `default` and `default + --cpu-moe` rows of the
+  memory budget come from reading llama.cpp's loader; whether this backend's split graphs behave with
+  CPU-resident weights, and what `--cpu-moe` costs in tokens per second, are unmeasured.
 - Flash attention (run with `-fa off`), ALiBi, attention sinks, convolutions, pooling, `im2col`, the other state-space ops (`SSM_SCAN`, `GATED_LINEAR_ATTN`, `RWKV_WKV6`, `RWKV_WKV7`) and vision RoPE are not lowered. Normal, NeoX, M-RoPE and IM-RoPE are.
 
 ## Scripts
