@@ -1,5 +1,6 @@
 #include "lower.h"
 
+#include "dequant.h"
 #include "ggml-impl.h"
 
 #include <algorithm>
@@ -23,6 +24,7 @@ static bool is_plain(ggml_type t) {
            t == GGML_TYPE_I64 || t == GGML_TYPE_I16 || t == GGML_TYPE_I8;
 }
 static bool is_float(ggml_type t) { return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16; }
+// the two types the host can convert on upload (to_device_parts); every other block type stays packed
 static bool is_deq_quant(ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; }
 
 // How block-quantized weights (Q4_0, Q8_0) live on the device, GGML_TPU_QUANT:
@@ -151,7 +153,7 @@ static bool readable(const ggml_tensor * t) {
         for (int k = 0; k < 4; k++) if (t->nb[k] % esz) return false;
         return true;
     }
-    if (!is_deq_quant(r->type)) return false;
+    if (!is_block_quant(r->type)) return false;
     if (t->type != r->type) return false;
     if (t == r) return true;
     const size_t rb = r->nb[1];
@@ -244,9 +246,9 @@ bool supports_op(const ggml_tensor * op) {
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32);
         }
         case GGML_OP_MUL_MAT:
-            return (is_float(s0->type) || is_deq_quant(s0->type)) && f(s1) && op->type == GGML_TYPE_F32;
+            return (is_float(s0->type) || is_block_quant(s0->type)) && f(s1) && op->type == GGML_TYPE_F32;
         case GGML_OP_GET_ROWS:
-            return (is_float(s0->type) || s0->type == GGML_TYPE_I32 || is_deq_quant(s0->type)) &&
+            return (is_float(s0->type) || s0->type == GGML_TYPE_I32 || is_block_quant(s0->type)) &&
                    s1->type == GGML_TYPE_I32;
         case GGML_OP_SET_ROWS:
             return f(s0) && (s1->type == GGML_TYPE_I32 || s1->type == GGML_TYPE_I64) && is_float(op->type);
@@ -285,6 +287,7 @@ public:
 
 private:
     hlo::Builder b_;
+    Dequant      dq_{b_};
     bool         mat_all_;
     const std::unordered_set<const ggml_tensor *> & keep_;
     std::string  prec_;
@@ -648,50 +651,11 @@ private:
     V act_silu(const V & x) { return b_.mul(x, b_.unary("logistic", x)); }
     V act_relu(const V & x) { return b_.max(x, b_.splat(0, x.sh, x.et)); }
 
-    // dequantize [.., row_bytes] ui8 -> [.., ne0] f32
-    V dequant(const V & q, ggml_type type, int64_t ne0) {
-        Shape lead(q.sh.begin(), q.sh.end() - 1);
-        const int64_t nb = ne0 / ggml_blck_size(type);
-        const int64_t bs = (int64_t) ggml_type_size(type);
-        Shape bsh = lead;
-        bsh.push_back(nb);
-        Shape blk = bsh;
-        blk.push_back(bs);
-        V x = b_.reshape(q, blk);
-        Shape st(blk.size(), 0), lim = blk;
-        lim.back() = 2;
-        V dbytes = b_.slice(x, st, lim);
-        V d = b_.convert(b_.bitcast_convert(dbytes, bsh, "f16"), "f32");
-        Shape bsh1 = bsh;
-        bsh1.push_back(1);
-        d = b_.reshape(d, bsh1);
-        st.back() = 2;
-        lim.back() = bs;
-        V qs = b_.slice(x, st, lim);
-        V vals;
-        Shape vsh = bsh;
-        if (type == GGML_TYPE_Q4_0) {
-            V lo = b_.binary("and", qs, b_.splat(15, qs.sh, "ui8"));
-            V hi = b_.binary("shift_right_logical", qs, b_.splat(4, qs.sh, "ui8"));
-            V both = b_.concat({lo, hi}, (int) qs.rank() - 1);
-            vals = b_.add_s(b_.convert(both, "f32"), -8.0);
-            vsh.push_back(32);
-        } else {  // Q8_0
-            V s8 = b_.bitcast_convert(qs, qs.sh, "i8");
-            vals = b_.convert(s8, "f32");
-            vsh.push_back(32);
-        }
-        V y = b_.mul(vals, b_.bcast_to(d, vals.sh));
-        Shape out = lead;
-        out.push_back(ne0);
-        return b_.reshape(y, out);
-    }
-
     // value of a float-or-quant tensor as f32 in shape4
     V f32_value(const ggml_tensor * t) {
         V v = value(t);
         if (as_int8(t)) return apply_scales(v, scales_of(t));
-        if (is_deq_quant(t->type) && !converted_on_upload(root_of(t))) return dequant(v, t->type, t->ne[0]);
+        if (is_block_quant(t->type) && !converted_on_upload(root_of(t))) return dq_.blocks(v, t->type, t->ne[0]);
         return f32(v);
     }
 
@@ -864,7 +828,7 @@ V Lowerer::op_get_rows(const ggml_tensor * X) {
         V gs = b_.gather(S, idx, {ix->ne[2], ix->ne[1], ix->ne[0], nb}, {3}, {0, 1, 2}, {0, 1, 2}, 3, {1, 1, 1, nb});
         return apply_scales(g, gs);
     }
-    if (is_deq_quant(a->type) && !converted_on_upload(root_of(a))) return dequant(g, a->type, a->ne[0]);
+    if (is_block_quant(a->type) && !converted_on_upload(root_of(a))) return dq_.blocks(g, a->type, a->ne[0]);
     return g;
 }
 

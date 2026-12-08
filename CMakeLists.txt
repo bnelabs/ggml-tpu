@@ -16,7 +16,7 @@ set(GGML_TPU_RPATH "${LLAMA_CPP_BUILD}/bin" CACHE STRING "where libggml-tpu.so f
 
 find_library(GGML_BASE_LIB ggml-base PATHS "${LLAMA_CPP_BUILD}/bin" NO_DEFAULT_PATH REQUIRED)
 
-set(TPU_SOURCES src/ggml-tpu.cpp src/lower.cpp src/hlo.cpp src/exec_pjrt.cpp)
+set(TPU_SOURCES src/ggml-tpu.cpp src/lower.cpp src/dequant.cpp src/hlo.cpp src/exec_pjrt.cpp)
 if (GGML_TPU_JAX)
     list(APPEND TPU_SOURCES src/exec_jax.cpp)
 endif()
@@ -30,6 +30,16 @@ add_custom_command(
     COMMENT "Generating XLA compile options")
 add_custom_target(ggml-tpu-compile-options DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/compile_options.inc")
 add_dependencies(ggml-tpu ggml-tpu-compile-options)
+
+# IQ codebook tables: static in llama.cpp's ggml-common.h, so they are generated from it here
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/quant_tables.inc"
+    COMMAND ${PYTHON_EXE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_quant_tables.py"
+            "${LLAMA_CPP_DIR}/ggml/src/ggml-common.h" "${CMAKE_CURRENT_BINARY_DIR}/quant_tables.inc"
+    DEPENDS tools/gen_quant_tables.py "${LLAMA_CPP_DIR}/ggml/src/ggml-common.h"
+    COMMENT "Generating IQ codebook tables")
+add_custom_target(ggml-tpu-quant-tables DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/quant_tables.inc")
+add_dependencies(ggml-tpu ggml-tpu-quant-tables)
 
 target_include_directories(ggml-tpu PRIVATE
     include
