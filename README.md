@@ -75,8 +75,9 @@ the `ggml_get_rows` that reads 16 of its rows per token runs on the CPU; `token_
 it. `--cpu-moe` does the same for `ffn_gate_exps`, `ffn_up_exps` and `ffn_down_exps`, which are 9.906 GiB.
 The two measured rows come from the real model with zeroed weights on a 24-core CPU host: 11,606 MiB and
 1,894 MiB on the device and 11,259 MiB and 20,971 MiB on the host, a little under the 12.064 / 2.158 GiB the
-loader suggested. The `--lazy-mode off` row is still unmeasured — it needs about 68 GiB of host RAM, which
-that machine does not have.
+loader suggested. The `tpu-compare` run on the real weights loaded the same 11,606 MiB on the device and
+11,259 MiB on the host, so zeroing the weights did not change the budget. The `--lazy-mode off` row is still
+unmeasured — it needs about 68 GiB of host RAM, which that machine does not have.
 
 Headroom, by context length:
 
@@ -133,8 +134,8 @@ A split graph is different, and is covered without the variable. A split is a `g
 ## Status
 
 **Nothing on this branch has been run on a TPU.** Every check below ran on the CPU through XLA with the `jax`
-executor — on a workstation, except the two real-model rows, which ran on a 24-core CPU host (2026-12-08,
-jax 0.12.1, llama.cpp `74e7f44650`, `GGML_TPU_QUANT=packed`):
+executor — on a workstation, except the real-model rows, which ran on a 24-core CPU host (2026-12-08 and
+2026-12-09, jax 0.12.1, llama.cpp `74e7f44650`, `GGML_TPU_QUANT=packed`):
 
 | Check | Result |
 | --- | --- |
@@ -146,12 +147,14 @@ jax 0.12.1, llama.cpp `74e7f44650`, `GGML_TPU_QUANT=packed`):
 | the whole reduced `qwen4exp` model end to end, `llama-completion -dev TPU0`, 8 tokens | 4 scheduler splits and 2 device programs per token; the larger program is 4786 nodes, 900 inputs, 91 outputs, 7,128,253 bytes, compiled in 3.96 s; 6 programs compiled in 12.6 s over the run, 0.39 tok/s |
 | the real `SC117` `UD-IQ2_XS` model end to end with zeroed weights, `llama-completion -dev TPU0`, 4 tokens | 4 scheduler splits and 2 device programs per token; the larger program is 5254 nodes, 900–958 inputs, 91 outputs, 7,381,136 bytes, compiled in 4.20 s; 6 programs compiled in 12.9 s over the run, 0.26 tok/s; 11,606 MiB of weights on the device and 11,259 MiB on the host; only `IM2COL` unsupported |
 | the same model with `--cpu-moe` | 84 scheduler splits, one CPU split around each MoE FFN; 17 programs with at most 143 nodes compiled in 2.2 s; 0.51 tok/s; 1,894 MiB of weights on the device and 20,971 MiB on the host |
+| the real `SC117` `UD-IQ2_XS` weights, `tpu-compare` against the CPU backend, 9 steps at `-c 256` | argmax agreement 9/9, every greedy token the same; worst nmse 2.127e-02, max\|diff\| 1.72 against logits of magnitude 16–23; the same 4 splits, 5440 nodes and 5254-node program, compiled in 4.06 s |
 | the programs a whole dense run compiles, `Qwen2.5-0.5B-Instruct` Q4_K_M through `llama-completion -dev TPU0` with `GGML_TPU_DUMP_DIR` | 3: a 2-token warmup, the 5-token prefill and one 1-token decode program that every later step reuses, so the KV cache growing does not force a compile per token |
 
-The two real-model rows used sparse GGUFs: the first 32 MiB of each shard — the real metadata, all 912
+The first two real-model rows used sparse GGUFs: the first 32 MiB of each shard — the real metadata, all 912
 tensors, the real shapes and quant types — with the weight data left as zeros, because the host that ran them
 could not carry 22.8 GiB over its network. Node counts, splits, compile times and memory do not depend on the
-values; the generated text does, so those rows say nothing about numerical accuracy.
+values; the generated text does, so those rows say nothing about numerical accuracy. The last row is the same
+model with the real weights, transferred afterwards and md5-verified on both ends.
 
 `test-backend-ops` at this pin also builds the scaled `MUL_MAT` / `MUL_MAT_ID` variants and the `GATED_DELTA_NET`
 replay; both are rejected in `supports_op` and run on the CPU. The one failure this branch used to carry — `SUM`
@@ -164,11 +167,11 @@ per-layer embedding module and the 11 attention layers.
 
 Not done:
 
-- **The real weights have never been computed on.** The real graph has been lowered end to end, with zeroed
-  weights — see Status. The values were never on that machine, so there is no numeric comparison of the real
-  model against the CPU backend, and whether a graph with real weights splits the same way is untested. How
-  long XLA takes to compile its programs on a v6e-1 and how much HBM libtpu reserves are unknown until the
-  notebook runs.
+- **The logit drift on the real model is larger than the reduced tests predict.** `tpu-compare` on the real
+  weights agrees with the CPU backend on 9 of 9 greedy tokens, but its worst nmse is 2.127e-02, against
+  8.4e-04 on the 41-layer stack and 1.278e-03 on `Qwen2.5-0.5B-Instruct`. It also grows with the generated
+  tokens, which points at the recurrent state or the MoE top-k routing rather than at one op. The comparison
+  ran 9 steps at `-c 256`; nothing longer has been tried, and no TPU has seen any of it.
 - **`--lazy-mode off`, `--n-cpu-moe N`, `-ot <regex>=CPU` and `--moe-cache-mib` have never been tried.**
   `--cpu-moe` has: the split graph behaves, and on a CPU host it is the faster configuration, 0.51 against
   0.26 tok/s. What it costs in tokens per second on a TPU, where the device matmul is fast and the host round
