@@ -106,6 +106,37 @@ int main(int argc, char ** argv) {
              ggml_tensor * v = input(b.cpu_ctx, b, 32, 16);
              b.out = ggml_mul(ctx, x, ggml_transpose(ctx, v));
          }},
+        // llama.cpp's build_moe_ffn as qwen4exp calls it (softmax gating, norm_w, no biases): argsort picks the
+        // experts, mul_mat_id gathers their weights and multiplies them, the slots are weighted and summed
+        {"moe ffn", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
+             const int64_t n_embd = 32, n_ff = 24, n_expert = 8, n_used = 2, n_tokens = 4;
+             auto exps = [&](int64_t n0, int64_t n1) {
+                 ggml_tensor * t = ggml_new_tensor_3d(ci, GGML_TYPE_F32, n0, n1, n_expert);
+                 b.inputs.push_back(t);
+                 return t;
+             };
+             ggml_tensor * cur      = input(ci, b, n_embd, n_tokens);
+             ggml_tensor * gate_inp = input(ci, b, n_embd, n_expert);
+
+             ggml_tensor * probs = ggml_soft_max(ctx, ggml_mul_mat(ctx, gate_inp, cur));        // [n_expert, n_tokens]
+             ggml_tensor * sel   = ggml_argsort_top_k(ctx, probs, n_used);                       // [n_used, n_tokens]
+             ggml_tensor * w     = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, n_tokens), sel);
+             w = ggml_reshape_2d(ctx, w, n_used, n_tokens);                                      // [n_used, n_tokens]
+             w = ggml_div(ctx, w, ggml_clamp(ctx, ggml_sum_rows(ctx, w), 6.103515625e-5f, INFINITY));
+             w = ggml_reshape_3d(ctx, w, 1, n_used, n_tokens);
+             ggml_build_forward_expand(gf, w);
+
+             ggml_tensor * c3   = ggml_reshape_3d(ctx, cur, n_embd, 1, n_tokens);                // one b row per token
+             ggml_tensor * up   = ggml_mul_mat_id(ctx, exps(n_embd, n_ff), c3, sel);              // [n_ff, n_used, n_tokens]
+             ggml_tensor * gate = ggml_mul_mat_id(ctx, exps(n_embd, n_ff), c3, sel);
+             ggml_tensor * down = ggml_mul_mat_id(ctx, exps(n_ff, n_embd), ggml_swiglu_split(ctx, gate, up), sel);
+             down = ggml_mul(ctx, down, w);                                                      // [n_embd, n_used, n_tokens]
+
+             b.out = ggml_view_2d(ctx, down, n_embd, n_tokens, down->nb[2], 0);
+             for (int64_t i = 1; i < n_used; i++) {
+                 b.out = ggml_add(ctx, b.out, ggml_view_2d(ctx, down, n_embd, n_tokens, down->nb[2], i * down->nb[1]));
+             }
+         }},
     };
 
     const char * reps_env = getenv("REGRESS_REPS");  // runs per case (default 2)

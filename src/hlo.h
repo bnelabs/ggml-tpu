@@ -57,6 +57,12 @@ public:
     // reductions: kind is "add" / "maximum" / "minimum"
     V reduce(const V & a, const std::vector<int64_t> & dims, const char * kind);
 
+    // stable sort along dim; returns the i32 permutation (ggml_argsort semantics)
+    V sort_indices(const V & a, int64_t dim, bool descending);
+
+    // inclusive prefix sum along dim
+    V cumsum(const V & a, int64_t dim);
+
     V dot_general(const V & lhs, const V & rhs,
                   const std::vector<int64_t> & lb, const std::vector<int64_t> & rb,
                   const std::vector<int64_t> & lc, const std::vector<int64_t> & rc,

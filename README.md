@@ -15,6 +15,8 @@ llama.cpp hands each backend a graph of tensor operations. Every other ggml back
   - `bf16` (default): dequantized to bf16 once, on upload. Fastest, but bf16 rounding changes most weights: on `gemma-4-E2B-it-q4_0-exact.gguf`, 70.7% of the file's 4,628,283,392 Q4_0 weights change value, by at most 0.39%. Takes 3.6x the device memory of the packed blocks.
   - `int8`: exact. Two arrays per weight, int8 codes and one f32 scale per 32-weight block, both stored column-major (K before M), which is the layout the TPU's int8 matrix multiply wants; in row-major order XLA transposed every weight in every program. Every weight is rebuilt exactly as code × scale inside the matrix multiply. The weights stay exact at any precision; the activations are rounded to bf16 below `GGML_TPU_PRECISION=HIGHEST`.
   - `packed`: ggml's 18- or 34-byte blocks as they are, dequantized exactly inside every program. Exact, and slower than `int8`.
+- **Every other block-quantized type** (`Q5_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`) is supported in `packed` mode only: the block bytes stay on the device and the program dequantizes them with the type's own bit layout. The IQ codebook grids are generated at build time from `ggml-common.h` (`tools/gen_quant_tables.py`), so they cannot drift from the ggml version being built against. `Q4_1`, `Q5_1`, `Q8_1`, `TQ1_0`, `TQ2_0`, `IQ1_S` and `IQ1_M` are not supported and fall back to the CPU.
+- **Mixture-of-experts** runs on the device: `MUL_MAT_ID` gathers the used experts' weights per token and multiplies them in token chunks, sized by `GGML_TPU_MMID_BUDGET_MB` so the gathered weights fit in HBM. `ARGSORT`, `TOP_K`, `ADD_ID`, `FILL`, `REPEAT` and `CUMSUM` are lowered too, which is what llama.cpp's MoE FFN needs around it.
 - **The graph cache** is keyed by a fingerprint of the graph's tensors, so a graph llama.cpp reuses skips lowering; programs are also cached by their text.
 - **Recompiles** happen when the graph's shape changes: once for the prompt batch size and once for single-token decode, and again when llama.cpp's KV window grows (it pads to 256). The release build patches llama.cpp (`scripts/llama.cpp-kv-full.patch`) so that `LLAMA_KV_FULL=1` keeps the window at the whole context; with `-ub 1` as well, every request runs one program. Colab v5e-1, 2026-11-22, eight chat turns at `-c 8192`: 0.2 to 9.6 s per turn and 104 to 108 tok/s decode with both, 6.4 to 73.5 s per turn without (same binary).
 
@@ -76,6 +78,7 @@ export GGML_TPU_PLATFORM=cpu JAX_PLATFORMS=cpu
 | `GGML_TPU_PRECISION` | XLA dot precision: `DEFAULT`, `HIGH`, `HIGHEST` (default `HIGHEST`); below `HIGHEST`, matrix multiplies take bf16 operands with f32 accumulation |
 | `GGML_TPU_QUANT` | `bf16` (default), `int8` or `packed`, see above |
 | `GGML_TPU_INT8_MATMUL` | `blockwise` scales per-block partial sums instead of the weights; measured slower (48.3 against 51.3 tok/s) |
+| `GGML_TPU_MMID_BUDGET_MB` | device memory one `MUL_MAT_ID` step may use for the gathered expert weights (default 2048); a single token that does not fit makes the op fall back to the CPU |
 | `GGML_TPU_SYNC` | wait for the device after every program, so `GGML_TPU_VERBOSE=1` timings show device time |
 | `GGML_TPU_VERBOSE` | `1` logs compiles and unsupported ops, `2` also dumps programs |
 | `GGML_TPU_DUMP_DIR` | where `.mlir` dumps go |
@@ -85,7 +88,9 @@ export GGML_TPU_PLATFORM=cpu JAX_PLATFORMS=cpu
 
 #### Tests
 
-`test-backend-ops -b TPU0 -o <OP>` compares each operation against llama.cpp's CPU backend. `tools/regress.cpp` (`build/tpu-regress`) runs whole graphs through `ggml_backend_sched` with the CPU as fallback, as llama.cpp does, and compares them with the CPU alone: an intermediate read by a CPU split, a read after an in-place write, a copy into a tensor nothing has written. `tools/compare.cpp` (`build/tpu-compare -m model.gguf`) loads one model twice, on the CPU and on this backend, feeds both the same tokens and compares the logits at every step.
+`test-backend-ops -b TPU0 -o <OP>` compares each operation against llama.cpp's CPU backend. `tools/regress.cpp` (`build/tpu-regress`) runs whole graphs through `ggml_backend_sched` with the CPU as fallback, as llama.cpp does, and compares them with the CPU alone: an intermediate read by a CPU split, a read after an in-place write, a copy into a tensor nothing has written, and llama.cpp's `build_moe_ffn` as `qwen4exp` calls it. `tools/compare.cpp` (`build/tpu-compare -m model.gguf`) loads one model twice, on the CPU and on this backend, feeds both the same tokens and compares the logits at every step.
+
+Two `test-backend-ops` cases compute a whole graph and then read nodes this backend drops — `MUL_MAT_ID_SHARED` and `TOPK_MOE` — so they need `GGML_TPU_MATERIALIZE_ALL=1`, where they pass 12/12 and 416/416. Without it the read aborts and ends the run. `ggml_backend_compare_graph_backend` reads those nodes without telling the backend, and llama.cpp's scheduler passes split graphs that have no flagged output either, so there is no rule that keeps them by default.
 
 Measured 2026-11-18 on the CPU through XLA (jax 0.11.0, llama.cpp `7182ef71e`):
 
@@ -199,4 +204,14 @@ With identical f32 weights and f32 arithmetic on both sides the TPU tracks the C
 
 #### Not supported yet
 
-Flash attention (run with `-fa off`), mixture-of-experts ops, quantized types other than Q4_0 and Q8_0, ALiBi, attention sinks, and multi-section RoPE.
+Flash attention (run with `-fa off`), ALiBi, attention sinks, `Q4_1`/`Q5_1`/`Q8_1`/`TQ1_0`/`TQ2_0`/`IQ1_S`/`IQ1_M` weights, convolutions, pooling, `im2col`, and the state-space ops (`SSM_CONV`, `SSM_SCAN`, `GATED_DELTA_NET`, `GATED_LINEAR_ATTN`, `RWKV_WKV6`, `RWKV_WKV7`). Vision RoPE (`GGML_ROPE_TYPE_VISION`) is not lowered; normal, NeoX, M-RoPE and IM-RoPE are.
+
+#### Qwen4-35B-A3B on a v6e-1 (work in progress)
+
+The `qwen4exp` architecture (41 layers: 30 gated-delta-net recurrent layers and 11 sparse-attention layers, 256 experts with 8 used, plus shared experts) needs these operations on top of what a dense llama needs, and all of them are now lowered and pass `test-backend-ops -b TPU0`: `MUL_MAT_ID`, `ARGSORT`, `TOP_K`, `FILL`, `REPEAT`, `CUMSUM`, `ggml_cast` (a `CPY` whose destination is the node itself), `SOFTPLUS`, and IM-RoPE. With `-fa off` and an f16 KV cache that puts the MoE FFN, the shared-expert FFN and the sparse attention of all 41 layers on the device.
+
+Still on the CPU, and the reason a full offload is not possible yet: `GATED_DELTA_NET` and `SSM_CONV` (the 30 recurrent layers), `LIGHTNING_INDEXER`, and `DSV4_HC_PRE`/`DSV4_HC_POST` (hyper-connections). llama.cpp's scheduler splits the graph around them, so each layer alternates between a TPU program and a CPU segment, and the CPU segment's weights are read back from the device.
+
+`notebooks/qwen4-35b-v6e-colab.ipynb` builds both trees on a Colab TPU runtime and runs `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` through the `pjrt` executor. 34.5 B parameters in `bf16` is about 69 GB, so on a 32 GB v6e-1 the default `GGML_TPU_QUANT` does not fit and `packed` is the only usable mode.
+
+Nothing here has been run on a v6e-1 yet; the lowering is verified on the CPU through XLA only.

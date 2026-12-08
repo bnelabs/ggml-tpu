@@ -137,6 +137,18 @@ void root_array_desc(const ggml_tensor * t, int part, Shape & sh, std::string & 
 
 static const ggml_tensor * root_of(const ggml_tensor * t) { return t->view_src ? t->view_src : t; }
 
+// tokens per MUL_MAT_ID step: the gathered expert weights are [tokens, used, rows, cols], so one token
+// costs used*rows*(4*cols + row bytes); 0 means even a single token does not fit the budget
+static int64_t mul_mat_id_chunk(const ggml_tensor * as, const ggml_tensor * ids) {
+    static const int64_t budget = [] {
+        const char * e = getenv("GGML_TPU_MMID_BUDGET_MB");
+        return (e ? strtoll(e, nullptr, 10) : 2048) * 1024 * 1024;
+    }();
+    const int64_t per_token = ids->ne[0] * as->ne[1] * (4 * as->ne[0] + (int64_t) ggml_row_size(as->type, as->ne[0]));
+    if (per_token > budget) return 0;
+    return std::max<int64_t>(1, budget / per_token);
+}
+
 static bool is_view_op(ggml_op op) {
     return op == GGML_OP_NONE || op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE ||
            op == GGML_OP_TRANSPOSE;
@@ -218,6 +230,7 @@ bool supports_op(const ggml_tensor * op) {
                 case GGML_UNARY_OP_HARDSIGMOID:
                 case GGML_UNARY_OP_EXP:
                 case GGML_UNARY_OP_GELU_ERF:
+                case GGML_UNARY_OP_SOFTPLUS:
                     return true;
                 default:
                     return false;
@@ -241,12 +254,28 @@ bool supports_op(const ggml_tensor * op) {
         }
         case GGML_OP_ROPE: {
             const int mode = ((const int32_t *) op->op_params)[2];
-            if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) return false;
+            if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX && mode != GGML_ROPE_TYPE_IMROPE &&
+                mode != GGML_ROPE_TYPE_MROPE) {
+                return false;
+            }
+            if ((mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) && s1->ne[0] != 4 * s0->ne[2]) {
+                return false;
+            }
             return (s0->type == GGML_TYPE_F32 || s0->type == GGML_TYPE_F16) && s1->type == GGML_TYPE_I32 &&
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32);
         }
         case GGML_OP_MUL_MAT:
             return (is_float(s0->type) || is_block_quant(s0->type)) && f(s1) && op->type == GGML_TYPE_F32;
+        case GGML_OP_MUL_MAT_ID: {
+            const ggml_tensor * ids = op->src[2];
+            if (!ids || !f(s1) || op->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) return false;
+            if (as_int8(s0) || !(is_float(s0->type) || is_block_quant(s0->type))) return false;
+            if (s0 != root_of(s0) || !ggml_is_contiguous(s0)) return false;
+            if (s0->ne[3] != 1 || s1->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) return false;
+            // b is indexed by the slot modulo its own row count, so it broadcasts over the slots
+            if (ids->ne[0] % s1->ne[1] != 0 || s1->ne[2] != ids->ne[1] || s0->ne[0] != s1->ne[0]) return false;
+            return mul_mat_id_chunk(s0, ids) > 0;
+        }
         case GGML_OP_GET_ROWS:
             return (is_float(s0->type) || s0->type == GGML_TYPE_I32 || is_block_quant(s0->type)) &&
                    s1->type == GGML_TYPE_I32;
@@ -255,11 +284,35 @@ bool supports_op(const ggml_tensor * op) {
         case GGML_OP_CPY:
         case GGML_OP_DUP:
         case GGML_OP_CONT:
-            return ((f(s0) && is_float(op->type)) || (s0->type == op->type && is_plain(op->type)));
+            // ggml_cast is a CPY whose dst is the node itself, so a type change has to be allowed here
+            if ((is_float(s0->type) || s0->type == GGML_TYPE_I32) && (is_float(op->type) || op->type == GGML_TYPE_I32)) {
+                return true;
+            }
+            return s0->type == op->type && is_plain(op->type);
         case GGML_OP_CONCAT:
             return s0->type == op->type && s1->type == op->type && is_plain(op->type);
         case GGML_OP_PAD:
             return f(s0) && is_float(op->type) && ggml_get_op_params_i32(op, 8) == 0;
+        case GGML_OP_REPEAT:
+            return f(s0) && op->type == s0->type && ggml_can_repeat(s0, op);
+        case GGML_OP_FILL:
+            return (s0->type == GGML_TYPE_F32 || s0->type == GGML_TYPE_F16) && op->type == s0->type;
+        case GGML_OP_ADD_ID: {
+            const ggml_tensor * ids = op->src[2];
+            if (!ids || !f(s0) || !f(s1) || op->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32) return false;
+            // b is a plain [n_expert, ne0] table indexed by ids[i1, i2]
+            if (s1->ne[2] != 1 || s1->ne[3] != 1 || s0->ne[3] != 1) return false;
+            return s0->ne[0] == s1->ne[0] && s0->ne[1] == ids->ne[0] && s0->ne[2] == ids->ne[1];
+        }
+        case GGML_OP_ARGSORT: {
+            const int32_t order = ggml_get_op_params_i32(op, 0);
+            return s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+                   (order == GGML_SORT_ORDER_ASC || order == GGML_SORT_ORDER_DESC);
+        }
+        case GGML_OP_TOP_K:
+            return s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 && op->ne[0] <= s0->ne[0];
+        case GGML_OP_CUMSUM:
+            return s0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_is_contiguous(s0);
         default:
             return false;
     }
@@ -661,6 +714,7 @@ private:
 
     V compute(const ggml_tensor * X);
     V op_mul_mat(const ggml_tensor * X);
+    V op_mul_mat_id(const ggml_tensor * X);
     V op_rope(const ggml_tensor * X);
     V op_get_rows(const ggml_tensor * X);
     V op_set_rows(const ggml_tensor * X);
@@ -730,6 +784,48 @@ V Lowerer::op_mul_mat(const ggml_tensor * X) {
     return b_.dot_general(B, A, {0, 1}, {0, 1}, {3}, {3}, "f32", prec_.c_str());
 }
 
+V Lowerer::op_mul_mat_id(const ggml_tensor * X) {
+    const ggml_tensor * as = X->src[0];  // [K, M, E, 1]
+    const ggml_tensor * bt = X->src[1];  // [K, Ub, T, 1]
+    const ggml_tensor * id = X->src[2];  // [U, T] i32
+    const int64_t K = as->ne[0], M = as->ne[1], U = id->ne[0], T = id->ne[1], Ub = bt->ne[1];
+    const bool lowp = prec_ != "HIGHEST";
+    const bool packed = is_block_quant(as->type) && !converted_on_upload(root_of(as));
+
+    V A = value(as);                             // [1, E, M, K or row bytes]
+    V B = b_.reshape(f32(value(bt)), {T, Ub, K});  // slot u of token t reads row u % Ub
+    V I = b_.reshape(value(id), {T, U, 1});        // expert id per token and slot
+    const int64_t W = A.sh[3];
+
+    // one step per token chunk: gathering every used expert for every token at once does not fit in HBM
+    const int64_t chunk = mul_mat_id_chunk(as, id);
+    std::vector<V> parts;
+    for (int64_t t0 = 0; t0 < T; t0 += chunk) {
+        const int64_t tc = std::min(chunk, T - t0);
+        V Ic = b_.slice(I, {t0, 0, 0}, {t0 + tc, U, 1});
+        V G  = b_.gather(A, Ic, {tc, U, M, W}, {2, 3}, {0, 1}, {1}, 2, {1, 1, M, W});
+        V Wc = packed ? dq_.blocks(G, as->type, K) : f32(G);  // [tc, U, M, K]
+        V Bc = b_.slice(B, {t0, 0, 0}, {t0 + tc, Ub, K});     // [tc, Ub, K]
+        if (Ub == 1) {
+            Bc = b_.broadcast_in_dim(Bc, {tc, U, K}, {0, 1, 2});
+        } else if (Ub != U) {
+            std::vector<V> rows;
+            for (int64_t u = 0; u < U; u++) {
+                const int64_t r = u % Ub;
+                rows.push_back(b_.slice(Bc, {0, r, 0}, {tc, r + 1, K}));
+            }
+            Bc = b_.concat(rows, 1);
+        }
+        Bc = b_.reshape(Bc, {tc, U, 1, K});
+        if (lowp) {
+            Wc = b_.convert(Wc, "bf16");
+            Bc = b_.convert(Bc, "bf16");
+        }
+        parts.push_back(b_.dot_general(Wc, Bc, {0, 1}, {0, 1}, {3}, {3}, "f32", prec_.c_str()));  // [tc, U, M, 1]
+    }
+    return b_.reshape(b_.concat(parts, 0), shape4(X));
+}
+
 V Lowerer::op_rope(const ggml_tensor * X) {
     const ggml_tensor * s0 = X->src[0];
     const int32_t * ip = (const int32_t *) X->op_params;
@@ -742,6 +838,8 @@ V Lowerer::op_rope(const ggml_tensor * X) {
     memcpy(&beta_fast, ip + 9, 4);
     memcpy(&beta_slow, ip + 10, 4);
     const int n_offs = ip[15];
+    const bool mrope = mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
+    const int32_t * sect = ip + 11;
 
     const int64_t ne0 = s0->ne[0], ne1 = s0->ne[1], ne2 = s0->ne[2], ne3 = s0->ne[3];
     const int64_t K = n_dims / 2;
@@ -774,8 +872,42 @@ V Lowerer::op_rope(const ggml_tensor * X) {
         W = b_.div(W, ff);
     }
     V pos = b_.convert(b_.reshape(value(X->src[1]), {X->src[1]->ne[0]}), "f32");
-    pos = b_.slice(pos, {0}, {ne2});
-    V theta = b_.mul(b_.broadcast_in_dim(pos, {ne2, K}, {0}), b_.broadcast_in_dim(W, {ne2, K}, {1}));
+    V theta;
+    if (mrope) {
+        // 4 position ids per token (t, h, w, e); each pair k takes one of them by its section
+        V P = b_.reshape(pos, {4, ne2});
+        const int64_t sect_dims = (int64_t) sect[0] + sect[1] + sect[2] + sect[3];
+        std::vector<std::vector<float>> mask(4, std::vector<float>(K, 0.0f));
+        for (int64_t k = 0; k < K; k++) {
+            const int64_t sector = k % sect_dims;
+            int x = 3;
+            if (mode == GGML_ROPE_TYPE_IMROPE) {
+                if (sector % 3 == 1 && sector < 3 * (int64_t) sect[1])      x = 1;
+                else if (sector % 3 == 2 && sector < 3 * (int64_t) sect[2]) x = 2;
+                else if (sector % 3 == 0 && sector < 3 * (int64_t) sect[0]) x = 0;
+            } else {
+                const int64_t sec_w = (int64_t) sect[0] + sect[1];
+                if (sector >= sect[0] && sector < sec_w)                  x = 1;
+                else if (sector >= sec_w && sector < sec_w + sect[2])     x = 2;
+                else if (sector >= sec_w + sect[2])                       x = 3;
+                else                                                      x = 0;
+            }
+            mask[x][k] = 1.0f;
+        }
+        V Wb = b_.broadcast_in_dim(W, {ne2, K}, {1});
+        bool have_theta = false;
+        for (int x = 0; x < 4; x++) {
+            if (std::none_of(mask[x].begin(), mask[x].end(), [](float v) { return v != 0.0f; })) continue;
+            V px = b_.reshape(b_.slice(P, {x, 0}, {x + 1, ne2}), {ne2});
+            V t = b_.mul(b_.mul(b_.broadcast_in_dim(px, {ne2, K}, {0}), Wb),
+                         b_.broadcast_in_dim(b_.dense_f32(mask[x], {K}), {ne2, K}, {1}));
+            theta = have_theta ? b_.add(theta, t) : t;
+            have_theta = true;
+        }
+    } else {
+        pos = b_.slice(pos, {0}, {ne2});
+        theta = b_.mul(b_.broadcast_in_dim(pos, {ne2, K}, {0}), b_.broadcast_in_dim(W, {ne2, K}, {1}));
+    }
     V cs = b_.mul_s(b_.unary("cosine", theta), mscale);
     V sn = b_.mul_s(b_.unary("sine", theta), mscale);
     Shape csh = {ne3, ne2, ne1, K};
@@ -919,6 +1051,11 @@ V Lowerer::op_unary(const ggml_tensor * X) {
         }
         case GGML_UNARY_OP_EXP:         return b_.unary("exponential", x);
         case GGML_UNARY_OP_GELU_ERF:    return act_gelu_erf(x);
+        case GGML_UNARY_OP_SOFTPLUS: {
+            // max(x,0) + log1p(exp(-|x|)) keeps exp() from overflowing for large x
+            V m = b_.max(x, b_.splat(0, x.sh, x.et));
+            return b_.add(m, b_.unary("log_plus_one", b_.unary("exponential", b_.unary("negate", b_.unary("abs", x)))));
+        }
         default: throw std::runtime_error("ggml-tpu: unsupported unary op");
     }
 }
@@ -979,6 +1116,7 @@ V Lowerer::compute(const ggml_tensor * X) {
         case GGML_OP_SOFT_MAX: return op_soft_max(X);
         case GGML_OP_ROPE:     return op_rope(X);
         case GGML_OP_MUL_MAT:  return op_mul_mat(X);
+        case GGML_OP_MUL_MAT_ID: return op_mul_mat_id(X);
         case GGML_OP_GET_ROWS: return op_get_rows(X);
         case GGML_OP_SET_ROWS: return op_set_rows(X);
         case GGML_OP_CPY:
@@ -995,6 +1133,33 @@ V Lowerer::compute(const ggml_tensor * X) {
         case GGML_OP_CONCAT: {
             const int dim = ggml_get_op_params_i32(X, 0);
             return b_.concat({value(X->src[0]), value(X->src[1])}, 3 - dim);
+        }
+        case GGML_OP_REPEAT:
+            return tile(b_.convert(value(X->src[0]), oet), shape4(X));
+        case GGML_OP_FILL:
+            // src[0] only supplies the shape; its contents are overwritten
+            return b_.splat(ggml_get_op_params_f32(X, 0), shape4(X), "f32");
+        case GGML_OP_ADD_ID: {
+            const ggml_tensor * a = X->src[0], * bt = X->src[1], * id = X->src[2];
+            // ids[i1, i2] picks row ids[i1,i2] of the [n_expert, ne0] table for every i0
+            V I = b_.reshape(b_.convert(value(id), "i32"), {a->ne[3], a->ne[2], a->ne[1], 1});
+            V tbl = b_.reshape(f32(value(bt)), {bt->ne[1], bt->ne[0]});
+            V G = b_.gather(tbl, I, shape4(X), {3}, {0}, {0}, 3, {1, a->ne[0]});
+            return b_.add(f32(value(a)), G);
+        }
+        case GGML_OP_ARGSORT: {
+            V x = f32(value(X->src[0]));
+            return b_.sort_indices(x, x.rank() - 1, ggml_get_op_params_i32(X, 0) == GGML_SORT_ORDER_DESC);
+        }
+        case GGML_OP_TOP_K: {
+            // the k largest indices, in descending order; ggml only guarantees the set, not the order
+            V x = f32(value(X->src[0]));
+            V idx = b_.sort_indices(x, x.rank() - 1, true);
+            return b_.slice(idx, {0, 0, 0, 0}, {x.sh[0], x.sh[1], x.sh[2], X->ne[0]});
+        }
+        case GGML_OP_CUMSUM: {
+            V x = f32(value(X->src[0]));
+            return b_.cumsum(x, x.rank() - 1);
         }
         default:
             throw std::runtime_error(std::string("ggml-tpu: op not implemented: ") + ggml_op_desc(X));

@@ -281,6 +281,37 @@ V Builder::reduce(const V & a, const std::vector<int64_t> & dims, const char * k
     return r;
 }
 
+V Builder::sort_indices(const V & a, int64_t dim, bool descending) {
+    V idx = iota(a.sh, (int) dim, "i32");
+    std::string la = fresh(), li = fresh(), ra = fresh(), ri = fresh(), c = fresh();
+    const std::string st = ttype({}, a.et), sti = ttype({}, "i32");
+    V vals{fresh(), a.sh, a.et};
+    V ids{fresh(), a.sh, "i32"};
+    body_ << "    " << vals.id << ", " << ids.id << " = \"stablehlo.sort\"(" << a.id << ", " << idx.id << ") ({\n"
+          << "    ^bb0(" << la << ": " << st << ", " << ra << ": " << st << ", " << li << ": " << sti << ", " << ri << ": " << sti << "):\n"
+          << "      " << c << " = \"stablehlo.compare\"(" << la << ", " << ra
+          << ") {comparison_direction = #stablehlo<comparison_direction " << (descending ? "GT" : "LT")
+          << ">, compare_type = #stablehlo<comparison_type " << (is_float(a.et) ? "FLOAT" : "SIGNED")
+          << ">} : (" << st << ", " << st << ") -> tensor<i1>\n"
+          << "      \"stablehlo.return\"(" << c << ") : (tensor<i1>) -> ()\n"
+          << "    }) {dimension = " << dim << " : i64, is_stable = true} : (" << ttype(a) << ", " << ttype(idx)
+          << ") -> (" << ttype(vals) << ", " << ttype(ids) << ")\n";
+    return ids;
+}
+
+V Builder::cumsum(const V & a, int64_t dim) {
+    // stablehlo.cumsum is not registered in every StableHLO version; shift-and-add is O(n log n)
+    const int64_t n = a.sh[dim];
+    V acc = a;
+    for (int64_t s = 1; s < n; s *= 2) {
+        Shape lo(a.sh.size(), 0), hi(a.sh.size(), 0);
+        lo[dim] = s;
+        V padded = pad(acc, scalar(0.0, acc.et), lo, hi);
+        acc = binary("add", acc, slice(padded, Shape(a.sh.size(), 0), a.sh));
+    }
+    return acc;
+}
+
 V Builder::dot_general(const V & lhs, const V & rhs,
                        const std::vector<int64_t> & lb, const std::vector<int64_t> & rb,
                        const std::vector<int64_t> & lc, const std::vector<int64_t> & rc,

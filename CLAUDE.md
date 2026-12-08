@@ -6,7 +6,7 @@ Out-of-tree ggml backend: lowers a whole ggml graph to one StableHLO program, co
 
 ## Build
 
-This repo builds against a separate, unmodified llama.cpp checkout at `~/llama.cpp`, pinned to commit `7182ef71e` (`scripts/setup-tpu-vm.sh`). Build llama.cpp first, as shared libs:
+This repo builds against a separate, unmodified llama.cpp checkout at `~/llama.cpp`. Two pins matter: `7182ef71e` is the default of `scripts/setup-tpu-vm.sh` and the commit every README measurement up to 2026-11-23 was taken on; the `qwen4-v6e` branch needs a llama.cpp that has `src/models/qwen4exp.cpp`, developed and tested against `8bb3cf0d2` (`bash scripts/setup-tpu-vm.sh 8bb3cf0d2`). Build llama.cpp first, as shared libs:
 
 ```bash
 cd ~/llama.cpp && cmake -S . -B build-tpu -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=ON \
@@ -26,6 +26,16 @@ cd ~/ggml-tpu && cmake -S . -B build -DLLAMA_CPP_DIR=$HOME/llama.cpp -DLLAMA_CPP
 - Per-op: `~/llama.cpp/build-tpu/bin/test-backend-ops -b TPU0 -o <OP>`. Graph patterns through the scheduler: `build/tpu-regress` (add a case there for every graph-level bug). Whole model: `build/tpu-compare -m model.gguf` (logits vs the CPU backend). No test suite or CI exists in this repo.
 - Expected failures, not regressions: GET_ROWS 37/56 in the default `GGML_TPU_QUANT=bf16` mode (bf16 rounding of weights) — use `packed` or `int8` for exact op tests; SUM 7/8 (near-zero total, flaky).
 - Reading a dropped intermediate tensor aborts; set `GGML_TPU_MATERIALIZE_ALL=1` when debugging.
+- `test-backend-ops` cases that compute the whole graph and then read fused intermediates need `GGML_TPU_MATERIALIZE_ALL=1`: `MUL_MAT_ID_SHARED` and `TOPK_MOE` both read nodes this backend drops, so without the flag the read aborts and kills the run. `ggml_backend_compare_graph_backend` reads them without telling the backend, so there is no way to keep them by default — llama.cpp's scheduler passes split graphs that have no flagged output either.
+- `test-backend-ops -o` treats an all-caps entry as an exact match against `ggml_op_desc(t)`, which for a unary tensor is the unary op name: `-o SOFTPLUS`, not `-o UNARY` or `-o softplus`.
+
+## Qwen4-35B-A3B (`qwen4-v6e`)
+
+- Lowered for `qwen4exp` and passing `test-backend-ops -b TPU0` on the CPU through XLA: `MUL_MAT_ID` (token-chunked, sized by `GGML_TPU_MMID_BUDGET_MB`), `ARGSORT`, `TOP_K`, `FILL`, `REPEAT`, `CUMSUM`, `ADD_ID`, `SOFTPLUS`, IM-RoPE and M-RoPE in `op_rope`, and `ggml_cast` — which in this llama.cpp is a `CPY` whose destination is the node itself, so the `CPY`/`DUP`/`CONT` case of `supports_op` has to allow float↔i32.
+- `MUL_MAT_ID` takes `b` with `ne[1]` of 1 as often as `n_expert_used` (`ggml.c` asserts `ids->ne[0] % b->ne[1] == 0`; the CPU kernel indexes `b` with `id % ne11`). `test-backend-ops` only builds the second shape, so a `supports_op` that demands `b->ne[1] == ids->ne[0]` passes every op test and still sends the real MoE FFN to the CPU. `tpu-regress`'s `moe ffn` case covers it.
+- `stablehlo.sort` takes its comparator block arguments pairwise per operand (`%lhs0, %rhs0, %lhs1, %rhs1`); `stablehlo.cumsum` is not registered in every StableHLO version, so `Builder::cumsum` is a log-step shift-and-add.
+- Still on the CPU, so a full offload is not possible yet: `GATED_DELTA_NET`, `SSM_CONV`, `LIGHTNING_INDEXER`, `DSV4_HC_PRE`/`DSV4_HC_POST`, `FLASH_ATTN_EXT`. llama.cpp's scheduler splits the graph around them.
+- Nothing on this branch has been run on a v6e-1 yet.
 
 ## TPU
 
