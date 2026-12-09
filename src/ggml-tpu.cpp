@@ -431,11 +431,10 @@ static void be_free(ggml_backend_t backend) {
                           be->n_runs, be->t_lower * k, be->t_lookup * k, be->t_args * k, be->t_exec * k, be->t_out * k);
         }
     }
-    try {
-        for (auto & kv : be->programs) executor()->release_program(kv.second.p);
-    } catch (const std::exception & e) {
-        GGML_LOG_ERROR("ggml-tpu: %s\n", e.what());
-    }
+    // The programs are not released here. XLA's async work runner can still hold the last reference to one, and the
+    // worker thread that drops it destroys the JIT engine there; when that lands while the process is tearing down,
+    // the mutex that teardown needs is already gone and the process aborts after all the work is done. The executor
+    // is a function-local static that is never destroyed, so the programs go away with the process instead.
     delete be;
     delete backend;
 }
