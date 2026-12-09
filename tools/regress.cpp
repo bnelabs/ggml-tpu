@@ -22,6 +22,7 @@ struct Case {
     const char *                                            name;
     std::function<void(Built &, ggml_context *, ggml_context *, ggml_cgraph *)> build;  // (result, inputs ctx, ops ctx, graph)
     int64_t                                                 n_tensors = 256;  // pool and graph size, for the deep cases
+    double                                                  tol       = 0.0;  // 0: derive it from the reference's sensitivity
 };
 
 static std::vector<float> run(const Case & c, std::vector<ggml_backend_t> backends, int reps, bool & ok, double perturb = 0.0) {
@@ -64,6 +65,12 @@ static std::vector<float> run(const Case & c, std::vector<ggml_backend_t> backen
                 ggml_backend_tensor_set(t, h.data(), 0, h.size() * sizeof(ggml_fp16_t));
                 continue;
             }
+            if (ggml_is_quantized(t->type)) {  // weights: quantize f32 with the same routine the converter uses
+                std::vector<uint8_t> q(ggml_nbytes(t));
+                ggml_quantize_chunk(t->type, v.data(), q.data(), 0, t->ne[1] * t->ne[2] * t->ne[3], t->ne[0], nullptr);
+                ggml_backend_tensor_set(t, q.data(), 0, q.size());
+                continue;
+            }
             ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
         }
         ok = ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS;
@@ -104,6 +111,13 @@ static ggml_tensor * mask(ggml_context * ctx, Built & b, int64_t n0, int64_t n1)
 
 static ggml_tensor * row_idx(ggml_context * ctx, Built & b, int64_t n) {
     ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+    b.inputs.push_back(t);
+    return t;
+}
+
+// a quantized weight, as the model holds it
+static ggml_tensor * qinput(ggml_context * ctx, Built & b, ggml_type type, int64_t n0, int64_t n1) {
+    ggml_tensor * t = ggml_new_tensor_2d(ctx, type, n0, n1);
     b.inputs.push_back(t);
     return t;
 }
@@ -374,6 +388,50 @@ int main(int argc, char ** argv) {
              }
              b.out = x;
          }, 8192},
+        // the hyper-connection weights at the model's shapes and quant types: hc_*_up is the only q6_K in the model
+        // with exactly one super-block per row (K = 256 = QK_K), and its src1 is the silu of a strided view of a
+        // matmul result. The dequant and the f32 matmul stay on the strict tolerance, so they still catch a wrong
+        // lowering; the quantized matmuls carry the tolerance the CPU reference's own 8-bit activation allows
+        {"q6_K [256,8192] dequant (get_rows)", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
+             b.out = ggml_get_rows(ctx, qinput(ci, b, GGML_TYPE_Q6_K, 256, 8192), row_idx(ci, b, 8192));
+         }},
+        {"mul_mat q6_K [256,8192] (hc_up)", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
+             b.out = ggml_mul_mat(ctx, qinput(ci, b, GGML_TYPE_Q6_K, 256, 8192), input(ci, b, 256, 5));
+         }, 256, 5e-2},
+        {"mul_mat q8_0 [8192,260] (hc_down_inject)", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
+             b.out = ggml_mul_mat(ctx, qinput(ci, b, GGML_TYPE_Q8_0, 8192, 260), input(ci, b, 8192, 5));
+         }, 256, 5e-2},
+        // controls for the cases above: the same shapes with an f32 weight, with q8_0 instead of q6_K, and with a
+        // q6_K row of several super-blocks, so the difference can be attributed to the weight type and not the shape
+        {"mul_mat f32 [256,8192]", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
+             b.out = ggml_mul_mat(ctx, input(ci, b, 256, 8192), input(ci, b, 256, 5));
+         }},
+        {"mul_mat q8_0 [256,8192]", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
+             b.out = ggml_mul_mat(ctx, qinput(ci, b, GGML_TYPE_Q8_0, 256, 8192), input(ci, b, 256, 5));
+         }, 256, 5e-2},
+        {"mul_mat q6_K [8192,260]", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
+             b.out = ggml_mul_mat(ctx, qinput(ci, b, GGML_TYPE_Q6_K, 8192, 260), input(ci, b, 8192, 5));
+         }, 256, 5e-2},
+        // build_hc_mix as the model runs it: q8_0 down_inject, the two strided views of its result, silu on the
+        // strided one, q6_K up, and the fused gated mean over the streams
+        {"qwen4exp hc_mix at model dims", [](Built & b, ggml_context * ci, ggml_context * ctx, ggml_cgraph * gf) {
+             const int64_t n_embd = 2048, hc = 4, n_tokens = 5, hc_dim = n_embd * hc, rank = 256;
+
+             ggml_tensor * x  = input3(ci, b, n_embd, hc, n_tokens);
+             ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), input(ci, b, n_embd, hc));
+             xn = ggml_reshape_2d(ctx, xn, hc_dim, n_tokens);
+
+             ggml_tensor * lo_inject = ggml_mul_mat(ctx, qinput(ci, b, GGML_TYPE_Q8_0, hc_dim, rank + hc), xn);
+             lo_inject = ggml_scale(ctx, lo_inject, 1.0f / (float) hc);
+             ggml_tensor * lo     = ggml_view_2d(ctx, lo_inject, rank, n_tokens, lo_inject->nb[1], 0);
+             ggml_tensor * inject = ggml_view_2d(ctx, lo_inject, hc, n_tokens, lo_inject->nb[1],
+                                                 ggml_row_size(lo_inject->type, rank));
+             lo = ggml_silu(ctx, lo);
+             ggml_tensor * gate = ggml_mul_mat(ctx, qinput(ci, b, GGML_TYPE_Q6_K, rank, hc_dim), lo);
+
+             b.out = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                                            ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
+         }, 256, 5e-2},
     };
 
     const char * reps_env = getenv("REGRESS_REPS");  // runs per case (default 2)
@@ -396,11 +454,16 @@ int main(int argc, char ** argv) {
             for (size_t i = 0; i < ref.size(); i++) err = fmax(err, fabs((double) ref[i] - got[i]) / (1.0 + fabs((double) ref[i])));
         }
         // a deep stack of untrained weights amplifies rounding by orders of magnitude, so the backend may differ
-        // from the reference by as much as the reference differs from itself under a one-ulp input change
-        const double tol = fmax(1e-3, 4.0 * sens);
+        // from the reference by as much as the reference differs from itself under a one-ulp input change; a case
+        // with a quantized weight sets tol instead, because the reference itself is only good to a few percent
+        const double tol = c.tol > 0 ? c.tol : fmax(1e-3, 4.0 * sens);
         const bool pass = ok_ref && ok_tpu && err < tol;
         char note[160] = "";
-        if (tol > 1e-3) snprintf(note, sizeof(note), " (tolerance %.3g: one ulp of input moves the reference by %.3g)", tol, sens);
+        if (c.tol > 0) {
+            snprintf(note, sizeof(note), " (tolerance %.3g: the CPU reference dots a quantized weight with an 8-bit copy of the activation)", tol);
+        } else if (tol > 1e-3) {
+            snprintf(note, sizeof(note), " (tolerance %.3g: one ulp of input moves the reference by %.3g)", tol, sens);
+        }
         printf("%zu %-34s %s  max rel err %.3g%s%s\n", ci, c.name, pass ? "OK  " : "FAIL", err, ok_tpu ? "" : " (compute failed)", note);
         failed += !pass;
     }
