@@ -14,6 +14,7 @@ llama.cpp hands a backend a graph of tensor operations. This backend turns the w
 - **Quantized weights** have three device formats, chosen with `GGML_TPU_QUANT`: `bf16` (default, dequantized on upload, fastest, rounds the weights), `int8` (exact, int8 codes plus one f32 scale per 32-weight block) and `packed` (the ggml blocks as they are, dequantized exactly inside each program — the only mode that supports the K-quants and IQ-quants). `Q4_1`, `Q5_1`, `Q8_1`, `TQ1_0`, `TQ2_0`, `IQ1_S` and `IQ1_M` fall back to the CPU.
 - **Mixture-of-experts** runs on the device. `MUL_MAT_ID` gathers the used experts' weights per token and multiplies them in token chunks sized by `GGML_TPU_MMID_BUDGET_MB`, so the gathered weights fit in HBM. `ARGSORT`, `TOP_K`, `ADD_ID`, `FILL`, `REPEAT` and `CUMSUM` are lowered too.
 - **Two executors.** `GGML_TPU_EXECUTOR=pjrt` loads `libtpu.so` and drives the TPU through the PJRT C API: no Python at run time, and the right choice on a TPU. `jax` embeds the Python interpreter that has JAX installed, so the lowering can be tested on a workstation without a TPU.
+- **Programs are never freed at exit.** Past `GGML_TPU_MAX_PROGRAMS` the least recently used program is retired and freed at the start of the next graph compute. Freeing one can drop the last reference to the XLA executable on one of XLA's own worker threads, which destroys the JIT engine there; when that lands while the process is tearing down, the mutex it needs is already gone and the run aborts after it has finished. Nothing is released on the way out: the executor is never destroyed, so the process reclaims what is left.
 
 ## Build
 
@@ -112,7 +113,7 @@ measured 511.6 MiB at `-c 512` and 535 MiB with `--cpu-moe`.
 | `GGML_TPU_MMID_BUDGET_MB` | device memory one `MUL_MAT_ID` step may use for the gathered expert weights (default 2048); a single token that does not fit makes the op fall back to the CPU |
 | `GGML_TPU_MATERIALIZE_ALL` | keep every intermediate tensor on the device |
 | `GGML_TPU_CACHE_DIR` | where the `pjrt` executor saves compiled programs, keyed by program text, compile options, device kind and plugin version |
-| `GGML_TPU_MAX_PROGRAMS` | compiled programs kept per backend; the least recently used is freed beyond it (default 64, `0` = no limit) |
+| `GGML_TPU_MAX_PROGRAMS` | compiled programs kept per backend; the least recently used is retired beyond it and freed at the start of the next graph compute (default 64, `0` = no limit) |
 | `GGML_TPU_MEMORY_MB` | device memory to report when the platform reports none (default 8192); llama.cpp fits the graph against this number, so set it to the real HBM figure when measuring a budget off-device |
 | `GGML_TPU_SYNC` | wait for the device after every program, so `GGML_TPU_VERBOSE=1` timings show device time |
 | `GGML_TPU_VERBOSE` | `1` logs compiles and unsupported ops, `2` also dumps programs. The logs go through ggml's INFO level, which llama.cpp's `common_log` ranks below its default threshold, so pass `-v` to the tool as well or nothing is printed |
@@ -124,7 +125,7 @@ measured 511.6 MiB at `-c 512` and 535 MiB with `--cpu-moe`.
 ## Tests
 
 - `test-backend-ops -b TPU0 -o <OP>` compares one operation against llama.cpp's CPU backend. An all-caps `-o` entry is matched against `ggml_op_desc`, which for a unary tensor is the unary op name: `-o SOFTPLUS`.
-- `build/tpu-regress` runs whole graphs through `ggml_backend_sched` with the CPU as fallback, as llama.cpp does, and compares them with the CPU alone: an intermediate read by a CPU split, an intermediate read by a later TPU split, a read after an in-place write, a copy into a tensor nothing has written, a strided root copied from the CPU, llama.cpp's `build_moe_ffn` as `qwen4exp` calls it, and `qwen4exp`'s recurrent layer, hyper-connection layer, lightning indexer, one full layer and 41 of them stacked. The tolerance is 1e-3, widened to four times how far one f32 ulp of input moves the CPU reference, which a deep stack of untrained weights needs.
+- `build/tpu-regress` runs whole graphs through `ggml_backend_sched` with the CPU as fallback, as llama.cpp does, and compares them with the CPU alone: an intermediate read by a CPU split, an intermediate read by a later TPU split, a read after an in-place write, a copy into a tensor nothing has written, a strided root copied from the CPU, llama.cpp's `build_moe_ffn` as `qwen4exp` calls it, and `qwen4exp`'s recurrent layer, hyper-connection layer, lightning indexer, one full layer and 41 of them stacked. The tolerance is 1e-3, widened to four times how far one f32 ulp of input moves the CPU reference, which a deep stack of untrained weights needs. Seven more run the real model's quantized hyper-connection matmuls — a `q6_K` dequant through `get_rows`, `q6_K` and `q8_0` matmuls at the model's shapes, an f32 matmul of the same shape, and `build_hc_mix` itself. Those carry a 5e-2 tolerance, because the CPU reference dots a quantized weight with an 8-bit copy of the activation while this backend dequantizes the weight and dots in f32; the dequant and f32 cases stay at 1e-3 so a wrong lowering still fails.
 - `build/tpu-compare -m model.gguf` loads one model twice, on the CPU and on this backend, feeds both the same tokens and compares the logits at every step.
 
 Two `test-backend-ops` cases compute a whole graph and then read nodes this backend drops — `MUL_MAT_ID_SHARED` and `TOPK_MOE` — so they need `GGML_TPU_MATERIALIZE_ALL=1`. Without it the read aborts and ends the run: `ggml_backend_compare_graph_backend` reads those nodes straight from the buffer without telling the backend, and nothing in the graph says they are wanted.
@@ -140,7 +141,7 @@ executor — on a workstation, except the real-model rows, which ran on a 24-cor
 | Check | Result |
 | --- | --- |
 | `test-backend-ops -b TPU0`, whole suite with `GGML_TPU_MATERIALIZE_ALL=1` | 10210/10210 |
-| `tpu-regress`, 11 graph patterns | 11/11, worst relative error 8.4e-04 on the 41-layer stack (tolerance 3.1e-03) |
+| `tpu-regress`, 18 graph patterns | 18/18; worst relative error 2.7e-02 on a quantized matmul (tolerance 5e-02), 8.4e-04 on the 41-layer stack (tolerance 3.1e-03) |
 | `test-backend-ops -b TPU0` for the ops `qwen4exp` adds: `MUL_MAT_ID`, `ARGSORT`, `TOP_K`, `TOP_K_MASK`, `ADD_ID`, `FILL`, `REPEAT`, `CUMSUM`, `SOFTPLUS`, `ggml_cast`, IM-RoPE | all pass; `TOP_K_MASK` 34/34, two `nh>1` shapes unsupported |
 | a dense model end to end, `Qwen2.5-0.5B-Instruct` Q4_K_M through `llama-completion` and `tpu-compare` | 15 tokens generated at 2.42 tok/s; argmax agreement 9/9, worst nmse 1.278e-03; no unsupported op |
 | 41 stacked `qwen4exp` layers, the model's `block_count` | one program, no scheduler split: 2378 nodes, 657 inputs, 83 outputs, 1,449,399 bytes, compiled in 0.97 s |
