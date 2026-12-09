@@ -394,6 +394,7 @@ struct Compiled {
 struct Backend {
     std::unordered_map<std::string, std::shared_ptr<Compiled>> by_graph;  // graph fingerprint -> program
     std::unordered_map<std::string, ProgEntry> programs;                   // program text -> compiled program
+    std::vector<Program> retired;                                          // evicted programs, released by the next graph compute
     uint64_t tick = 0;
     size_t   max_programs = [] { const char * v = getenv("GGML_TPU_MAX_PROGRAMS"); return (size_t) (v ? atoll(v) : 64); }();
     size_t n_compiles = 0;
@@ -405,7 +406,7 @@ struct Backend {
 
 static const char * be_name(ggml_backend_t) { return "TPU"; }
 
-// free the least recently used program and every graph that maps to it
+// take the least recently used program out of the cache, and every graph that maps to it
 static void evict_one(Backend * be) {
     auto victim = be->programs.end();
     for (auto it = be->programs.begin(); it != be->programs.end(); ++it) {
@@ -417,8 +418,20 @@ static void evict_one(Backend * be) {
         if (it->second->pe == pe) it = be->by_graph.erase(it);
         else ++it;
     }
-    executor()->release_program(pe->p);
+    be->retired.push_back(pe->p);
     be->programs.erase(victim);
+}
+
+// Release what eviction took out of the cache. This is the only place a program is released, and it runs at the start
+// of a graph compute: the process is up, and the last execute of anything in the list finished at least one whole
+// compute ago, so XLA's async work runner has had time to drop the reference it holds from its task closure.
+static void release_retired(Backend * be) {
+    try {
+        for (Program p : be->retired) executor()->release_program(p);
+    } catch (const std::exception & e) {
+        GGML_LOG_ERROR("ggml-tpu: %s\n", e.what());
+    }
+    be->retired.clear();
 }
 
 static void be_free(ggml_backend_t backend) {
@@ -431,10 +444,11 @@ static void be_free(ggml_backend_t backend) {
                           be->n_runs, be->t_lower * k, be->t_lookup * k, be->t_args * k, be->t_exec * k, be->t_out * k);
         }
     }
-    // The programs are not released here. XLA's async work runner can still hold the last reference to one, and the
-    // worker thread that drops it destroys the JIT engine there; when that lands while the process is tearing down,
-    // the mutex that teardown needs is already gone and the process aborts after all the work is done. The executor
-    // is a function-local static that is never destroyed, so the programs go away with the process instead.
+    // Nothing is released here. A program is only released by release_retired, at the start of a graph compute: XLA's
+    // async work runner can still hold the last reference to one, and the worker thread that drops it destroys the JIT
+    // engine there. During teardown the mutex that destruction needs is already gone, so the process aborts after all
+    // the work is done. The executor is a function-local static that is never destroyed, so what is left goes away
+    // with the process.
     delete be;
     delete backend;
 }
@@ -454,6 +468,7 @@ static ggml_status be_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph
     using clk = std::chrono::steady_clock;
     auto secs = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double>(b - a).count(); };
     try {
+        release_retired(be);
         auto t0 = clk::now();
         const bool mat_all = env_flag("GGML_TPU_MATERIALIZE_ALL");
         std::shared_ptr<Compiled> C;
