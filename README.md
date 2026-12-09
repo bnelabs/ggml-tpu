@@ -149,6 +149,7 @@ executor — on a workstation, except the real-model rows, which ran on a 24-cor
 | the real `SC117` `UD-IQ2_XS` model end to end with zeroed weights, `llama-completion -dev TPU0`, 4 tokens | 4 scheduler splits and 2 device programs per token; the larger program is 5254 nodes, 900–958 inputs, 91 outputs, 7,381,136 bytes, compiled in 4.20 s; 6 programs compiled in 12.9 s over the run, 0.26 tok/s; 11,606 MiB of weights on the device and 11,259 MiB on the host; only `IM2COL` unsupported |
 | the same model with `--cpu-moe` | 84 scheduler splits, one CPU split around each MoE FFN; 17 programs with at most 143 nodes compiled in 2.2 s; 0.51 tok/s; 1,894 MiB of weights on the device and 20,971 MiB on the host |
 | the real `SC117` `UD-IQ2_XS` weights, `tpu-compare` against the CPU backend, 9 steps at `-c 256` | argmax agreement 9/9, every greedy token the same; worst nmse 2.127e-02, max\|diff\| 1.72 against logits of magnitude 16–23; the same 4 splits, 5440 nodes and 5254-node program, compiled in 4.06 s |
+| the same weights through `llama-completion -dev TPU0`, 12 tokens at `-c 256` | decode 2.38 s/token (0.42 tok/s) and prompt eval 605 ms/token, peak RSS 53.8 GB; with `--cpu-moe`, 1.45 s/token (0.69 tok/s), 58 ms/token and 29.2 GB |
 | the programs a whole dense run compiles, `Qwen2.5-0.5B-Instruct` Q4_K_M through `llama-completion -dev TPU0` with `GGML_TPU_DUMP_DIR` | 3: a 2-token warmup, the 5-token prefill and one 1-token decode program that every later step reuses, so the KV cache growing does not force a compile per token |
 
 The first two real-model rows used sparse GGUFs: the first 32 MiB of each shard — the real metadata, all 912
@@ -156,6 +157,10 @@ tensors, the real shapes and quant types — with the weight data left as zeros,
 could not carry 22.8 GiB over its network. Node counts, splits, compile times and memory do not depend on the
 values; the generated text does, so those rows say nothing about numerical accuracy. The last row is the same
 model with the real weights, transferred afterwards and md5-verified on both ends.
+
+The throughput row is a CPU-through-XLA figure and forecasts nothing about a TPU: the decode time is XLA
+executing the graph on the CPU, which `GGML_TPU_SYNC=1` makes visible in this backend's own timers, and the
+host side moves about 1.5 MiB per token, so it is not the limit.
 
 `test-backend-ops` at this pin also builds the scaled `MUL_MAT` / `MUL_MAT_ID` variants and the `GATED_DELTA_NET`
 replay; both are rejected in `supports_op` and run on the CPU. The one failure this branch used to carry — `SUM`
@@ -175,10 +180,12 @@ Not done:
   f32, so the reference is the approximate side: the `q6_K` dequant through `get_rows` is bit-exact and an f32
   matmul of the same shape agrees to 1.6e-06, while a `q6_K` matmul differs by 2.7e-02. That is consistent
   with the end-to-end figure, though it was not reproduced op by op. The comparison ran 9 steps at `-c 256`;
-  nothing longer has been tried, and no TPU has seen any of it.
+  nothing longer has been tried, and no TPU has seen any of it. A second prompt — 75 tokens, `-n 8` — agreed
+  on 8 of 9: step 7 picks a different greedy token (cpu 5440, tpu 279), so the 9-of-9 above is prompt-specific
+  and not a floor.
 - **`--lazy-mode off`, `--n-cpu-moe N`, `-ot <regex>=CPU` and `--moe-cache-mib` have never been tried.**
-  `--cpu-moe` has: the split graph behaves, and on a CPU host it is the faster configuration, 0.51 against
-  0.26 tok/s. What it costs in tokens per second on a TPU, where the device matmul is fast and the host round
+  `--cpu-moe` has: the split graph behaves, and on a CPU host it is the faster configuration, 0.69 against
+  0.42 tok/s decoding the real weights. What it costs in tokens per second on a TPU, where the device matmul is fast and the host round
   trip is not, is unmeasured.
 - Flash attention (run with `-fa off`), ALiBi, attention sinks, convolutions, pooling, `im2col`, the other state-space ops (`SSM_SCAN`, `GATED_LINEAR_ATTN`, `RWKV_WKV6`, `RWKV_WKV7`) and vision RoPE are not lowered. Normal, NeoX, M-RoPE and IM-RoPE are. `qwen4exp`'s per-layer-embedding module uses `im2col`, so the scheduler runs that one node on the CPU and splits the graph around it; the split is handled, but the round trip to the host costs time.
 
