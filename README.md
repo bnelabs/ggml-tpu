@@ -168,11 +168,14 @@ per-layer embedding module and the 11 attention layers.
 
 Not done:
 
-- **The logit drift on the real model is larger than the reduced tests predict.** `tpu-compare` on the real
-  weights agrees with the CPU backend on 9 of 9 greedy tokens, but its worst nmse is 2.127e-02, against
-  8.4e-04 on the 41-layer stack and 1.278e-03 on `Qwen2.5-0.5B-Instruct`. It also grows with the generated
-  tokens, which points at the recurrent state or the MoE top-k routing rather than at one op. The comparison
-  ran 9 steps at `-c 256`; nothing longer has been tried, and no TPU has seen any of it.
+- **The logit difference on the real model is the CPU reference's, not this backend's.** `tpu-compare` on the
+  real weights agrees with the CPU backend on 9 of 9 greedy tokens, but its worst nmse is 2.127e-02, against
+  8.4e-04 on the 41-layer stack. `ggml-cpu` packs the f32 activation into the weight's `vec_dot_type` — `q8_K`
+  for `q6_K`, `q8_0` for `q8_0` — before the dot product, while this backend dequantizes the weight and dots in
+  f32, so the reference is the approximate side: the `q6_K` dequant through `get_rows` is bit-exact and an f32
+  matmul of the same shape agrees to 1.6e-06, while a `q6_K` matmul differs by 2.7e-02. That is consistent
+  with the end-to-end figure, though it was not reproduced op by op. The comparison ran 9 steps at `-c 256`;
+  nothing longer has been tried, and no TPU has seen any of it.
 - **`--lazy-mode off`, `--n-cpu-moe N`, `-ot <regex>=CPU` and `--moe-cache-mib` have never been tried.**
   `--cpu-moe` has: the split graph behaves, and on a CPU host it is the faster configuration, 0.51 against
   0.26 tok/s. What it costs in tokens per second on a TPU, where the device matmul is fast and the host round
